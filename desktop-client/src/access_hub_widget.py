@@ -218,6 +218,7 @@ TABLE_PRIORITY = {
     "الصيدليات": 9,
     "الساحات": 10,
     "الشطب": 11,
+    "توسيع نطاق": 12,
 }
 
 # المسميات والأيقونات الاحترافية لمنع أي بتر أو تشويه للكلمات عبر كافة الشاشات
@@ -235,6 +236,7 @@ TABLE_DISPLAY_META = {
     "الصيدليات": ("💊", "الصيدليات"),
     "الساحات": ("🚗", "الساحات"),
     "الشطب": ("🚫", "الشطب"),
+    "توسيع نطاق": ("🛡️", "توسيع نطاق"),
 }
 
 def sort_tables_by_priority(tables):
@@ -271,6 +273,7 @@ COLUMN_PRIORITY = {
     'العمل التجاري': 5,
     'نوع النشاط': 5,
     'النشاط': 5,
+    'النشاط التجاري': 5,
     'EnglishActivity': 6,
 
     # 4. الصنف والدرجة
@@ -290,6 +293,7 @@ COLUMN_PRIORITY = {
     'Address': 10,
     'عنوان المحل': 10,
     'المنطقة': 10,
+    'المحافظة / الغرفة': 10,
 
     # 7. التواريخ
     'تأريخه': 11,
@@ -298,7 +302,10 @@ COLUMN_PRIORITY = {
     'تاريخ الانتساب': 11,
     'AffiliationDate': 11,
     'تاريخ التسجيل': 11,
+    'تاريخ الكتاب الوارد': 11,
+    'تاريخ الاسم التجاري': 11,
     'ExpirationDate': 12,
+    'تاريخ كتاب الإجابة': 12,
     'تاريخ التعديل': 13,
     'تاريخ الشطب': 13,
 
@@ -307,11 +314,13 @@ COLUMN_PRIORITY = {
     'رقم الاسم التجاري': 14,
     'رقم  التجاري': 14,
     'رقم التجديد': 15,
+    'رقم الكتاب الوارد': 15,
     'RenewalNo': 15,
     'ID': 16,
     'id': 16,
     'IDNo': 16,
     'ID_No': 16,
+    'رقم كتاب الإجابة': 16,
     'StampNo': 17,
     'CommercialNo': 17,
     'تسلسل الشركة': 17,
@@ -328,10 +337,15 @@ COLUMN_PRIORITY = {
     'جنسيته': 25,
 
     # 10. التعديل والشطب والملاحظات
+    'حالة الكتاب': 29,
+    'إجابة الغرفة': 29,
     'التعديل': 30,
     'الشطب': 31,
     'العمل التجاري القديم': 32,
+    'حالة التكرار': 32,
     'الملاحظات': 33,
+    'ملاحظات': 33,
+    'المصدر': 34,
     'المرفق': 34,
     'المرفقات': 34,
     'Field1': 35,
@@ -441,7 +455,7 @@ def extract_card_fields(row: dict) -> dict:
             break
 
     activity = None
-    for cand in ("نوع النشاط", "النشاط", "Activity", "العمل", "العمل التجاري", "SpecificActivity", "EnglishActivity", "نوع المحل"):
+    for cand in ("نوع النشاط", "النشاط", "النشاط التجاري", "Activity", "العمل", "العمل التجاري", "SpecificActivity", "EnglishActivity", "نوع المحل"):
         val = row.get(cand)
         if val and str(val).strip():
             activity = str(val).strip()
@@ -455,14 +469,14 @@ def extract_card_fields(row: dict) -> dict:
             break
 
     address = None
-    for cand in ("العنوان", "عنوان المحل", "Address", "المنطقة"):
+    for cand in ("العنوان", "عنوان المحل", "Address", "المنطقة", "المحافظة / الغرفة"):
         val = row.get(cand)
         if val and str(val).strip():
             address = str(val).strip()
             break
 
     date_val = None
-    for cand in ("تاريخ التسجيل", "تاريخ التجديد", "تاريخ انتهاء الإجازة", "تأريخه", "تاريخه", "تأريحه", "تاريخ الانتساب", "تاريخ التعديل", "تاريخ الشطب", "Date", "RegDate", "AffiliationDate"):
+    for cand in ("تاريخ التسجيل", "تاريخ التجديد", "تاريخ انتهاء الإجازة", "تاريخ الكتاب الوارد", "تاريخ الاسم التجاري", "تاريخ كتاب الإجابة", "تأريخه", "تاريخه", "تأريحه", "تاريخ الانتساب", "تاريخ التعديل", "تاريخ الشطب", "Date", "RegDate", "AffiliationDate"):
         val = row.get(cand)
         if val and str(val).strip():
             date_val = str(val).strip()
@@ -850,7 +864,7 @@ class DataLoaderThread(QThread):
 
 class RecordFormDialog(QDialog):
     """نافذة لإضافة أو تعديل قيد بتصميم عصري مطابق لموقع الويب (شبكة من عمودين وإخفاء الحقول الفارغة تلقائياً)"""
-    def __init__(self, title, columns, initial_data=None, files_list=None, parent=None):
+    def __init__(self, title, columns, initial_data=None, files_list=None, parent=None, default_file=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(680, 700)
@@ -897,6 +911,10 @@ class RecordFormDialog(QDialog):
             for f in self.files_list:
                 fname = f.get("name", "") if isinstance(f, dict) else str(f)
                 self.file_combo.addItem(fname)
+            if default_file:
+                idx = self.file_combo.findText(default_file)
+                if idx >= 0:
+                    self.file_combo.setCurrentIndex(idx)
             file_box.addWidget(self.file_combo)
             layout.addLayout(file_box)
 
@@ -2810,6 +2828,41 @@ class AccessHubWidget(QWidget):
                             else:
                                 item.setFont(QFont("IBM Plex Sans Arabic", 9, QFont.Weight.Bold))
                                 item.setForeground(QColor("#14372e"))
+                        elif col == 'حالة التكرار':
+                            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                            if val_str.startswith(('متكرر بين الملفات', 'مكرر في نفس الملف')):
+                                item.setText(f"🔁 {val_str}")
+                                item.setForeground(QColor("#9C3300"))
+                                item.setBackground(QColor("#FFF2CC"))
+                                item.setFont(QFont("IBM Plex Sans Arabic", 9, QFont.Weight.Bold))
+                            elif val_str.startswith(('تطابق رقم الاسم', 'تشابه محتمل')):
+                                item.setText(f"⚠️ {val_str}")
+                                item.setForeground(QColor("#7F6000"))
+                                item.setBackground(QColor("#FFF9DB"))
+                                item.setFont(QFont("IBM Plex Sans Arabic", 9, QFont.Weight.Bold))
+                            elif val_str.startswith('نفس الاسم بنشاط'):
+                                item.setText(f"ℹ️ {val_str}")
+                                item.setForeground(QColor("#1F4E78"))
+                                item.setBackground(QColor("#E8F1FA"))
+                                item.setFont(QFont("IBM Plex Sans Arabic", 9))
+                            else:
+                                item.setForeground(QColor("#595959"))
+                                item.setFont(QFont("IBM Plex Sans Arabic", 9))
+                        elif col == 'إجابة الغرفة':
+                            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                            if 'لا مانع' in val_str or 'تمت حماية' in val_str:
+                                item.setText(f"✅ {val_str}")
+                                item.setForeground(QColor("#065F46"))
+                                item.setBackground(QColor("#ECFDF5"))
+                                item.setFont(QFont("IBM Plex Sans Arabic", 9, QFont.Weight.Bold))
+                            elif 'لا يمكن' in val_str:
+                                item.setText(f"⛔ {val_str}")
+                                item.setForeground(QColor("#991B1B"))
+                                item.setBackground(QColor("#FEF2F2"))
+                                item.setFont(QFont("IBM Plex Sans Arabic", 9, QFont.Weight.Bold))
+                            else:
+                                item.setForeground(QColor("#344054"))
+                                item.setFont(QFont("IBM Plex Sans Arabic", 9))
                         elif col in ('ArabicName', 'اسم التاجر', 'الاسم التجاري', 'الإسم التجاري', 'اسم الشركة', 'اسم الفندق', 'اسم الصيدلية', 'اسم المعمل', 'اسم الدلال', 'صاحب الاسم التجاري', 'اسم صاحب الفندق', 'اسم صاحب المعمل', 'اسم صاحب المكتب', 'اسم صاحب الصيدلية', 'اسم صاحب الشركة', 'الإسم', 'EnglishName'):
                             item.setForeground(QColor("#14372e"))
                             item.setFont(QFont("IBM Plex Sans Arabic", 9, QFont.Weight.Bold))
@@ -2818,7 +2871,7 @@ class AccessHubWidget(QWidget):
                             item.setForeground(QColor("#344054"))
                             item.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
                             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                        elif any(k in col_lower for k in ('activity', 'address', 'العمل', 'النشاط', 'العنوان', 'محل', 'منطقة')):
+                        elif any(k in col_lower for k in ('activity', 'address', 'العمل', 'النشاط', 'العنوان', 'محل', 'منطقة', 'المحافظة')):
                             item.setForeground(QColor("#344054"))
                             item.setFont(QFont("IBM Plex Sans Arabic", 9))
                             item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -2874,8 +2927,12 @@ class AccessHubWidget(QWidget):
                     self.table_widget.setColumnWidth(c, 190)
                 elif any(k in h_text for k in ("العمل", "Activity", "النشاط")):
                     self.table_widget.setColumnWidth(c, 220)
-                elif any(k in h_text for k in ("العنوان", "Address")):
+                elif any(k in h_text for k in ("العنوان", "Address", "المحافظة")):
                     self.table_widget.setColumnWidth(c, 190)
+                elif "حالة التكرار" in h_text or "ملاحظات" in h_text or "المصدر" in h_text:
+                    self.table_widget.setColumnWidth(c, 220)
+                elif "إجابة الغرفة" in h_text or "حالة الكتاب" in h_text:
+                    self.table_widget.setColumnWidth(c, 160)
                 elif any(k in h_text for k in ("هاتف", "Mobile", "Phone")):
                     self.table_widget.setColumnWidth(c, 130)
                 elif any(k in h_text for k in ("تاريخ", "تأريخ", "Date")):
@@ -3328,7 +3385,8 @@ class AccessHubWidget(QWidget):
             return
         cols = self.current_data["columns"]
         files = self.current_data.get("files", [])
-        dlg = RecordFormDialog(f"إضافة قيد جديد في جدول ({self.active_table})", cols, files_list=files if self.active_file == "all" else None, parent=self)
+        default_target = "توسيع نطاق" if (self.active_file == "all" and self.active_table == "توسيع نطاق") else None
+        dlg = RecordFormDialog(f"إضافة قيد جديد في جدول ({self.active_table})", cols, files_list=files if self.active_file == "all" else None, parent=self, default_file=default_target)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             new_data = dlg.get_data()
             target_file = dlg.get_target_file() or (self.active_file if self.active_file != "all" else self.current_data["files"][0]["name"])

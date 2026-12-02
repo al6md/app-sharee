@@ -87,6 +87,7 @@ const TABLE_META: Record<string, { icon: string; title: string }> = {
   'الصيدليات': { icon: '💊', title: 'الصيدليات' },
   'الساحات': { icon: '🚗', title: 'الساحات' },
   'الشطب': { icon: '🚫', title: 'الشطب' },
+  'توسيع نطاق': { icon: '🛡️', title: 'توسيع نطاق' },
 };
 
 export default function AccessHubPage() {
@@ -492,6 +493,12 @@ export default function AccessHubPage() {
       const guid = typeof window !== 'undefined' ? localStorage.getItem('sharecoc_device_guid') || '' : '';
       const isAdminSession = typeof window !== 'undefined' && localStorage.getItem('sharecoc_admin_session') === 'true';
       const targetTable = (activeTable === 'all' ? (addSelectedTable || 'التجار') : activeTable);
+      const targetFile =
+        activeFile !== 'all'
+          ? activeFile
+          : targetTable === 'توسيع نطاق'
+            ? 'توسيع نطاق'
+            : (data?.files[0]?.name || '');
       const res = await fetch('/api/access-hub', {
         method: 'POST',
         headers: { 
@@ -500,7 +507,7 @@ export default function AccessHubPage() {
           ...(isAdminSession ? { 'x-admin-role': 'admin' } : {}),
         },
         body: JSON.stringify({
-          file: activeFile === 'all' ? (data?.files[0]?.name || '') : activeFile,
+          file: targetFile,
           table: targetTable,
           record: formData,
           guid,
@@ -733,6 +740,31 @@ export default function AccessHubPage() {
       }
     }
 
+    // تمييز حالة التكرار وإجابة الغرفة في توسيع النطاق
+    if (col === 'حالة التكرار') {
+      if (str.startsWith('متكرر بين الملفات') || str.startsWith('مكرر في نفس الملف')) {
+        return <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-orange-50 text-orange-900 border border-orange-300">🔁 {str}</span>;
+      }
+      if (str.startsWith('تطابق رقم الاسم') || str.startsWith('تشابه محتمل')) {
+        return <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-900 border border-amber-300">⚠️ {str}</span>;
+      }
+      if (str.startsWith('نفس الاسم بنشاط')) {
+        return <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-900 border border-blue-200">ℹ️ {str}</span>;
+      }
+      if (str === 'فريد') {
+        return <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-slate-50 text-slate-600 border border-slate-200">{str}</span>;
+      }
+    }
+
+    if (col === 'إجابة الغرفة') {
+      if (str.includes('لا مانع') || str.includes('تمت حماية')) {
+        return <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-50 text-emerald-900 border border-emerald-300">✅ {str}</span>;
+      }
+      if (str.includes('لا يمكن')) {
+        return <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-rose-50 text-rose-900 border border-rose-300">⛔ {str}</span>;
+      }
+    }
+
     // تمييز أسماء التجار والشركات والفنادق والمطاعم والصيدليات والمعامل
     if ([
       'ArabicName',
@@ -798,6 +830,7 @@ export default function AccessHubPage() {
     const activity =
       row['نوع النشاط'] ||
       row['النشاط'] ||
+      row['النشاط التجاري'] ||
       row.Activity ||
       row['العمل'] ||
       row['العمل التجاري'] ||
@@ -818,12 +851,16 @@ export default function AccessHubPage() {
       row['عنوان المحل'] ||
       row.Address ||
       row['المنطقة'] ||
+      row['المحافظة / الغرفة'] ||
       null;
 
     const dateVal =
       row['تاريخ التسجيل'] ||
       row['تاريخ التجديد'] ||
       row['تاريخ انتهاء الإجازة'] ||
+      row['تاريخ الكتاب الوارد'] ||
+      row['تاريخ الاسم التجاري'] ||
+      row['تاريخ كتاب الإجابة'] ||
       row['تأريخه'] ||
       row['تاريخه'] ||
       row['تأريحه'] ||
