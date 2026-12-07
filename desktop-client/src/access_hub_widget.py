@@ -134,16 +134,34 @@ def _mutations_rank(mut: dict, path: Path) -> tuple:
 
 
 def load_local_mutations(local_dir=None) -> dict:
-    """تحميل أحدث سجل للطفرات والتعديلات من المجلد المحلي أو AppData"""
+    """تحميل أحدث سجل للطفرات والتعديلات من كافة المجلدات المحلية وAppData"""
     default_mut = {"adds": [], "updates": {}, "deletes": [], "added_columns": {}, "deleted_columns": {}, "column_orders": {}, "roles": {}}
     candidates = []
+    seen_paths = set()
+
+    def _add_candidate(dir_path):
+        if dir_path is None:
+            return
+        try:
+            mp = (Path(dir_path) / "mutations.json").resolve()
+            key = str(mp).lower()
+            if key not in seen_paths:
+                seen_paths.add(key)
+                candidates.append(mp)
+        except Exception:
+            mp = Path(dir_path) / "mutations.json"
+            key = str(mp).lower()
+            if key not in seen_paths:
+                seen_paths.add(key)
+                candidates.append(mp)
+
+    _add_candidate(_get_writable_appdata_hub_dir())
     if local_dir is not None:
-        candidates.append(Path(local_dir) / "mutations.json")
+        _add_candidate(local_dir)
     else:
-        candidates.append(get_local_data_dir() / "mutations.json")
-    appdata_mut = _get_writable_appdata_hub_dir() / "mutations.json"
-    if all(str(appdata_mut) != str(c) for c in candidates):
-        candidates.append(appdata_mut)
+        _add_candidate(get_local_data_dir())
+    for d in get_all_local_data_dirs():
+        _add_candidate(d)
 
     best_data = None
     best_rank = None
@@ -163,17 +181,23 @@ def load_local_mutations(local_dir=None) -> dict:
 
 def save_local_mutations(mutations: dict, local_dir=None):
     """حفظ سجل الطفرات والتعديلات محلياً بشكل ذري وتحديث كاش الذاكرة لكافة المجلدات النشطة"""
-    dirs_to_update = get_all_local_data_dirs()
     appdata_dir = _get_writable_appdata_hub_dir()
-    for extra in (local_dir, appdata_dir):
-        if extra is not None:
-            try:
-                extra_p = Path(extra)
-                if all(str(extra_p.resolve()) != str(d.resolve()) for d in dirs_to_update):
-                    dirs_to_update.append(extra_p)
-            except Exception:
-                if extra not in dirs_to_update:
-                    dirs_to_update.append(extra)
+    dirs_to_update = []
+    seen = set()
+    for extra in [appdata_dir, local_dir] + list(get_all_local_data_dirs()):
+        if extra is None:
+            continue
+        try:
+            res_p = Path(extra).resolve()
+            key = str(res_p).lower()
+            if key not in seen:
+                seen.add(key)
+                dirs_to_update.append(res_p)
+        except Exception:
+            key = str(extra).lower()
+            if key not in seen:
+                seen.add(key)
+                dirs_to_update.append(Path(extra))
 
     for d in dirs_to_update:
         try:
@@ -283,10 +307,11 @@ def canon_table(name) -> str:
 
 
 def normalize_arabic(text) -> str:
-    """تطبيع النص العربي لضمان تطابق البحث (ة/ه، أ/إ/آ/ا، ى/ي/ی، الكاف، التشكيل، المسافات)"""
+    """تطبيع النص العربي والأرقام الهندية لضمان تطابق البحث (ة/ه، أ/إ/آ/ا، ى/ي/ی، الكاف، التشكيل، المسافات)"""
     if text is None:
         return ""
     s = str(text).lower()
+    s = s.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
     s = re.sub(r"[أإآٱ]", "ا", s)
     s = re.sub(r"[ةۀە]", "ه", s)
     s = re.sub(r"[ىيیئ]", "ي", s)
@@ -314,7 +339,7 @@ TABLE_SEARCH_ALIASES = {
 
 
 def row_matches_search(row: dict, search_tokens: list[str]) -> bool:
-    """التحقق من مطابقة كافة كلمات البحث المطبّعة لحقول القيد أو اسم الجدول/القسم أو مرادفاته"""
+    """التحقق من مطابقة كافة كلمات البحث المطبّعة لحقول القيد أو اسم الجدول/القسم أو مرادفاته و(ال) التعريف والمسافات"""
     if not search_tokens:
         return True
     row_table_norm = normalize_arabic(row.get("_adh_table"))
@@ -327,12 +352,25 @@ def row_matches_search(row: dict, search_tokens: list[str]) -> bool:
             if nv:
                 row_values.append(nv)
 
+    compact_text = re.sub(r"\s+", "", " ".join([row_table_norm, row_file_norm, *table_aliases, *row_values]))
+
     for token in search_tokens:
         if token in row_table_norm or token in row_file_norm:
             continue
         if any(token in alias for alias in table_aliases):
             continue
         if any(token in val for val in row_values):
+            continue
+        if token.startswith("ال") and len(token) >= 4:
+            stem = token[2:]
+            if (
+                stem in row_table_norm
+                or any(stem in alias for alias in table_aliases)
+                or any(stem in val for val in row_values)
+            ):
+                continue
+        compact_token = re.sub(r"\s+", "", token)
+        if len(compact_token) >= 3 and compact_token in compact_text:
             continue
         return False
     return True
@@ -3261,7 +3299,7 @@ class AccessHubWidget(QWidget):
         val = self.combo_file.currentData()
         if val and val != self.active_file:
             self.active_file = val
-            self.active_table = ""
+            self.active_table = "all"
             self.current_page = 1
             self.load_data()
 
@@ -3473,7 +3511,7 @@ class AccessHubWidget(QWidget):
         self.sync_worker.sync_completed.connect(on_done)
         self.sync_worker.start()
 
-    def _apply_local_add(self, record: dict):
+    def _apply_local_add(self, record: dict, server_sig: str | None = None):
         """تخزين وتثبيت القيد المضاف محلياً فوراً وتحديث الذاكرة"""
         local_dir = get_local_data_dir()
         mut = load_local_mutations(local_dir)
@@ -3483,7 +3521,7 @@ class AccessHubWidget(QWidget):
             adds = [a for a in adds if a.get("_adh_id") != rec_id]
         adds.insert(0, record)
         mut["adds"] = adds
-        mut["last_sync"] = datetime.now(timezone.utc).isoformat()
+        mut["last_sync"] = server_sig or record.get("_adh_created_at") or datetime.now(timezone.utc).isoformat()
         save_local_mutations(mut, local_dir)
 
     def _apply_local_update(self, record_id: str, updates: dict):
@@ -3661,9 +3699,20 @@ class AccessHubWidget(QWidget):
                         created_record["_adh_table"] = target_table
                         created_record["_adh_created_at"] = datetime.now(timezone.utc).isoformat()
 
-                    self._apply_local_add(created_record)
+                    self._apply_local_add(created_record, server_sig=resp_json.get("sig"))
+                    if self.search_input.text().strip():
+                        self.search_timer.stop()
+                        self.search_input.blockSignals(True)
+                        self.search_input.clear()
+                        self.search_input.blockSignals(False)
+                    if self.sort_dir == "asc":
+                        self.sort_dir = "none"
                     self.current_page = 1
-                    QMessageBox.information(self, "نجاح", "تمت إضافة القيد بنجاح ومزامنته سحابياً لجميع الأجهزة.")
+                    QMessageBox.information(
+                        self,
+                        "نجاح",
+                        f"تمت إضافة القيد في ({target_file} - {target_table}) بنجاح ومزامنته سحابياً لجميع الأجهزة.",
+                    )
                     self.load_data()
                     self._start_background_sync(force=True)
                 else:

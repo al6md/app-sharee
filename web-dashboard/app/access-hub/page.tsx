@@ -591,10 +591,15 @@ export default function AccessHubPage() {
       if (resJson.success) {
         setIsAddModalOpen(false);
         setFormData({});
+        if (sortDir === 'asc') {
+          setSortDir('none');
+        }
+        setSearchQuery('');
+        setDebouncedSearch('');
         setPage(1);
-        fetchData(false, 1);
-        setAutoSyncMessage('تمت إضافة القيد بنجاح ومزامنته سحابياً مع الجميع');
-        setTimeout(() => setAutoSyncMessage(null), 3500);
+        fetchData(false, 1, '');
+        setAutoSyncMessage(`تمت إضافة القيد في (${targetFile} - ${targetTable}) وحفظه سحابياً بنجاح`);
+        setTimeout(() => setAutoSyncMessage(null), 4000);
       } else {
         alert(resJson.error || 'فشل حفظ القيد');
       }
@@ -1258,7 +1263,7 @@ export default function AccessHubPage() {
             value={activeFile}
             onChange={(e) => {
               setActiveFile(e.target.value);
-              setActiveTable(e.target.value === 'all' ? 'all' : '');
+              setActiveTable('all');
               setPage(1);
             }}
             className="bg-[#F7F8FA] border border-[#D0D5DD] rounded-lg px-2.5 py-1 text-xs font-bold text-[#14372e] outline-none hover:border-[#14372e] focus:border-[#14372e] transition cursor-pointer max-w-[260px] truncate"
@@ -1286,7 +1291,7 @@ export default function AccessHubPage() {
             value={activeFile}
             onChange={(e) => {
               setActiveFile(e.target.value);
-              setActiveTable(e.target.value === 'all' ? 'all' : '');
+              setActiveTable('all');
               setPage(1);
             }}
             className="w-full bg-[#F7F8FA] border border-[#D0D5DD] rounded-xl px-3 py-1.5 text-xs font-bold text-[#14372e] outline-none appearance-none pr-8 pl-3"
@@ -1553,10 +1558,23 @@ export default function AccessHubPage() {
             <p className="font-bold text-sm">{error}</p>
           </div>
         ) : !data?.rows || data.rows.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center p-12 text-center text-[#667085] gap-2">
+          <div className="h-full flex flex-col items-center justify-center p-12 text-center text-[#667085] gap-3">
             <AlertCircle className="w-8 h-8 text-[#98A2B3]" />
             <p className="text-sm font-bold">لا توجد سجلات مطابقة للبحث أو الجدول فارغ</p>
             <p className="text-xs text-[#98A2B3]">يمكنك كتابة كلمة بحث أخرى أو إضافة قيد جديد بالضغط على "إضافة قيد"</p>
+            {searchQuery.trim() && (activeFile !== 'all' || activeTable !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveFile('all');
+                  setActiveTable('all');
+                  setPage(1);
+                }}
+                className="mt-1 px-4 py-2 bg-[#14372e] hover:bg-[#1a473b] text-white rounded-xl text-xs font-bold shadow-xs transition cursor-pointer"
+              >
+                🔍 البحث في جميع الأقسام والأصناف
+              </button>
+            )}
           </div>
         ) : viewMode === 'cards' ? (
           /* عرض البطاقات الذكية العملي للجوال والشاشات المختلفة */

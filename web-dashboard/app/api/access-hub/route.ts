@@ -181,6 +181,8 @@ function normalizeArabic(text: any): string {
   if (text === null || text === undefined) return '';
   return String(text)
     .toLowerCase()
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
     .replace(/[أإآٱ]/g, 'ا')
     .replace(/[ةۀە]/g, 'ه')
     .replace(/[ىيیئ]/g, 'ي')
@@ -449,7 +451,7 @@ export async function GET(req: NextRequest) {
       mutations
     );
 
-    const isAllTables = requestedTable === 'all' || requestedTable === 'all_categories' || (!requestedTable && requestedFile === 'all');
+    const isAllTables = !requestedTable || requestedTable === 'all' || requestedTable === 'all_categories';
 
     if (requestedFile === 'all') {
       // 🌐 وضع الدمج الشامل (كافة الملفات مدمجة)
@@ -529,14 +531,16 @@ export async function GET(req: NextRequest) {
               }
             }
 
-            // جمع السجلات الأساسية
+            // جمع السجلات الأساسية بدون تعديل الكائنات المخزنة في الكاش
             const tableRows = content.tables[tblName] || [];
             for (let idx = 0; idx < tableRows.length; idx++) {
               const row = tableRows[idx];
-              if (!row._adh_file) row._adh_file = f.name;
-              row._adh_table = activeTable;
-              if (!row._adh_id) row._adh_id = `${f.name}_${tblName}_${idx}`;
-              rawRows.push(row);
+              rawRows.push({
+                ...row,
+                _adh_file: row._adh_file || f.name,
+                _adh_table: activeTable,
+                _adh_id: row._adh_id || `${f.name}_${tblName}_${idx}`,
+              });
             }
           }
         }
@@ -631,14 +635,16 @@ export async function GET(req: NextRequest) {
         // الأعمدة بترتيب الأولوية الذكي (اسم التاجر والنشاط والصنف والهاتف أولاً)
         baseColumns = sortColumnsByPriority(content.columns?.[activeTable] || []);
 
-        // السجلات الأساسية
+        // السجلات الأساسية بدون تعديل الكائنات المخزنة في الكاش
         const tableRows = content.tables[activeTable] || [];
         for (let idx = 0; idx < tableRows.length; idx++) {
           const row = tableRows[idx];
-          if (!row._adh_file) row._adh_file = requestedFile;
-          if (!row._adh_table) row._adh_table = activeTable;
-          if (!row._adh_id) row._adh_id = `${requestedFile}_${activeTable}_${idx}`;
-          rawRows.push(row);
+          rawRows.push({
+            ...row,
+            _adh_file: row._adh_file || requestedFile,
+            _adh_table: row._adh_table || activeTable,
+            _adh_id: row._adh_id || `${requestedFile}_${activeTable}_${idx}`,
+          });
         }
       }
     }
@@ -665,7 +671,7 @@ export async function GET(req: NextRequest) {
       actualSortCol = dateColumns[0] || '';
     }
 
-    // تصفية البحث الشامل والذكي (يدعم كافة الأصناف وتطابق الأحرف العربية ومرادفات الفئات)
+    // تصفية البحث الشامل والذكي (يدعم كافة الأصناف وتطابق الأحرف العربية ومرادفات الفئات و"ال" التعريف والمسافات)
     let filteredRows = mergedRows;
     if (search) {
       const normalizedSearch = normalizeArabic(search);
@@ -682,10 +688,27 @@ export async function GET(req: NextRequest) {
             .map(([, v]) => normalizeArabic(v))
             .filter(Boolean);
 
+          const compactText = [rowTableNorm, rowFileNorm, ...tableAliases, ...rowValues]
+            .join(' ')
+            .replace(/\s+/g, '');
+
           return searchTokens.every((token) => {
             if (rowTableNorm.includes(token) || rowFileNorm.includes(token)) return true;
             if (tableAliases.some((alias) => alias.includes(token))) return true;
-            return rowValues.some((v) => v.includes(token));
+            if (rowValues.some((v) => v.includes(token))) return true;
+            if (token.startsWith('ال') && token.length >= 4) {
+              const stem = token.slice(2);
+              if (
+                rowTableNorm.includes(stem) ||
+                tableAliases.some((alias) => alias.includes(stem)) ||
+                rowValues.some((v) => v.includes(stem))
+              ) {
+                return true;
+              }
+            }
+            const compactToken = token.replace(/\s+/g, '');
+            if (compactToken.length >= 3 && compactText.includes(compactToken)) return true;
+            return false;
           });
         });
       }
@@ -1091,10 +1114,12 @@ export async function POST(req: NextRequest) {
     }
 
     const newRecord = await addAccessRecord(cleanFile, cleanTable, sanitizedRecord);
+    const { mutations: latestMut } = await getAccessHubMutations(false);
     return NextResponse.json({ 
       success: true, 
       message: 'تمت إضافة القيد وحفظه سحابياً بنجاح',
-      record: newRecord 
+      record: newRecord,
+      sig: latestMut.last_sync,
     });
   } catch (err: any) {
     console.error('Access Hub POST Error:', err);
@@ -1122,10 +1147,12 @@ export async function PUT(req: NextRequest) {
     }
 
     const updated = await updateAccessRecord(id, updates);
+    const { mutations: latestMut } = await getAccessHubMutations(false);
     return NextResponse.json({ 
       success: true, 
       message: 'تم حفظ التعديل سحابياً بنجاح',
-      record: updated 
+      record: updated,
+      sig: latestMut.last_sync,
     });
   } catch (err: any) {
     console.error('Access Hub PUT Error:', err);
@@ -1167,9 +1194,11 @@ export async function DELETE(req: NextRequest) {
     }
 
     await deleteAccessRecord(id);
+    const { mutations: latestMut } = await getAccessHubMutations(false);
     return NextResponse.json({ 
       success: true, 
-      message: 'تم الحذف وتحديث السحابة بنجاح' 
+      message: 'تم الحذف وتحديث السحابة بنجاح',
+      sig: latestMut.last_sync,
     });
   } catch (err: any) {
     console.error('Access Hub DELETE Error:', err);
