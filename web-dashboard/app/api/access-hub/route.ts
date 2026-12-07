@@ -181,12 +181,31 @@ function normalizeArabic(text: any): string {
   if (text === null || text === undefined) return '';
   return String(text)
     .toLowerCase()
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه')
-    .replace(/ى/g, 'ي')
-    .replace(/[\u064B-\u065F]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/[ةۀە]/g, 'ه')
+    .replace(/[ىيیئ]/g, 'ي')
+    .replace(/ک/g, 'ك')
+    .replace(/ؤ/g, 'و')
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
 }
+
+const TABLE_SEARCH_ALIASES: Record<string, string[]> = {
+  'الصيدليات': ['صيدليه', 'الصيدليه', 'صيدليات', 'الصيدليات', 'صيدل'],
+  'الفنادق': ['فندق', 'الفندق', 'فنادق', 'الفنادق'],
+  'المطاعم': ['مطعم', 'المطعم', 'مطاعم', 'المطاعم'],
+  'المقاهي': ['مقهي', 'المقهي', 'مقاهي', 'المقاهي', 'كوفي'],
+  'المعامل': ['معمل', 'المعمل', 'معامل', 'المعامل'],
+  'الشركات': ['شركه', 'الشركه', 'شركات', 'الشركات'],
+  'الدلالين': ['دلال', 'الدلال', 'دلالين', 'الدلالين', 'دلاليه'],
+  'دلالين': ['دلال', 'الدلال', 'دلالين', 'الدلالين', 'دلاليه'],
+  'الساحات': ['ساحه', 'الساحه', 'ساحات', 'الساحات'],
+  'التجار': ['تاجر', 'التاجر', 'تجار', 'التجار'],
+  'توسيع نطاق': ['توسيع', 'نطاق', 'حمايه'],
+  'التعديل': ['تعديل', 'التعديل'],
+  'الشطب': ['شطب', 'الشطب'],
+};
 
 const _fileRamCache = new Map<string, { mtime: number; content: any }>();
 
@@ -401,8 +420,20 @@ export async function GET(req: NextRequest) {
     }
 
     // فحص التحديثات الحية الفوري
-    if (checkSig !== null && checkSig !== undefined && checkSig === currentSig) {
-      return NextResponse.json({ success: true, changed: false, sig: currentSig });
+    const checkOnly = url.searchParams.get('check_only') === '1';
+    if (checkSig !== null && checkSig !== undefined) {
+      if (checkSig === currentSig) {
+        return NextResponse.json(
+          { success: true, changed: false, sig: currentSig },
+          { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+        );
+      }
+      if (checkOnly) {
+        return NextResponse.json(
+          { success: true, changed: true, sig: currentSig },
+          { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+        );
+      }
     }
 
     let rawRows: any[] = [];
@@ -589,7 +620,11 @@ export async function GET(req: NextRequest) {
 
         baseColumns = sortColumnsByPriority(colsOrder);
       } else {
-        if (!activeTable || !fileTablesSet.has(activeTable)) {
+        if (activeTable === 'الدلالين' && !fileTablesSet.has('الدلالين') && fileTablesSet.has('دلالين')) {
+          activeTable = 'دلالين';
+        } else if (activeTable === 'دلالين' && !fileTablesSet.has('دلالين') && fileTablesSet.has('الدلالين')) {
+          activeTable = 'الدلالين';
+        } else if (!activeTable || !fileTablesSet.has(activeTable)) {
           activeTable = availableTables[0] || '';
         }
 
@@ -630,25 +665,30 @@ export async function GET(req: NextRequest) {
       actualSortCol = dateColumns[0] || '';
     }
 
-    // تصفية البحث الشامل والذكي (يدعم كافة الأصناف وتطابق الأحرف العربية)
+    // تصفية البحث الشامل والذكي (يدعم كافة الأصناف وتطابق الأحرف العربية ومرادفات الفئات)
     let filteredRows = mergedRows;
     if (search) {
-      const searchTokens = search.split(/\s+/).filter(Boolean).map(normalizeArabic);
+      const normalizedSearch = normalizeArabic(search);
+      const searchTokens = normalizedSearch.split(/\s+/).filter(Boolean);
 
-      filteredRows = mergedRows.filter((row) => {
-        const rowTableNorm = normalizeArabic(row._adh_table);
-        const rowFileNorm = normalizeArabic(row._adh_file);
+      if (searchTokens.length > 0) {
+        filteredRows = mergedRows.filter((row) => {
+          const rowTableNorm = normalizeArabic(row._adh_table);
+          const rowFileNorm = normalizeArabic(row._adh_file);
+          const tableAliases = TABLE_SEARCH_ALIASES[rowTableNorm] || [];
 
-        const rowValues = Object.entries(row)
-          .filter(([k]) => !k.startsWith('_adh_'))
-          .map(([, v]) => normalizeArabic(v))
-          .filter(Boolean);
+          const rowValues = Object.entries(row)
+            .filter(([k]) => !k.startsWith('_adh_'))
+            .map(([, v]) => normalizeArabic(v))
+            .filter(Boolean);
 
-        return searchTokens.every((token) => {
-          if (rowTableNorm.includes(token) || rowFileNorm.includes(token)) return true;
-          return rowValues.some((v) => v.includes(token));
+          return searchTokens.every((token) => {
+            if (rowTableNorm.includes(token) || rowFileNorm.includes(token)) return true;
+            if (tableAliases.some((alias) => alias.includes(token))) return true;
+            return rowValues.some((v) => v.includes(token));
+          });
         });
-      });
+      }
     }
 
     // تطبيق الترتيب الزمني (من الجديد للقديم أو العكس)
@@ -693,30 +733,34 @@ export async function GET(req: NextRequest) {
 
     const grandTotalRecords = activeFiles.reduce((sum, f) => sum + (f.total_rows || 0), 0);
 
-    return NextResponse.json({
-      success: true,
-      sig: currentSig,
-      current_role: callerRole,
-      files: activeFiles,
-      all_files: allFiles,
-      deleted_sections: deletedSections,
-      custom_sections: customSections,
-      trash_bin: mutations.trash_bin || [],
-      roles: mutations.roles || {},
-      total_records: Math.max(0, grandTotalRecords),
-      active_file: requestedFile,
-      active_table: activeTable,
-      available_tables: availableTables,
-      columns,
-      date_columns: dateColumns,
-      sort_col: actualSortCol,
-      sort_dir: effectiveSortDir,
-      total_matches: totalMatches,
-      page,
-      limit,
-      total_pages: Math.ceil(totalMatches / limit) || 1,
-      rows: paginatedRows,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        changed: checkSig !== null && checkSig !== undefined && checkSig !== currentSig,
+        sig: currentSig,
+        current_role: callerRole,
+        files: activeFiles,
+        all_files: allFiles,
+        deleted_sections: deletedSections,
+        custom_sections: customSections,
+        trash_bin: mutations.trash_bin || [],
+        roles: mutations.roles || {},
+        total_records: Math.max(0, grandTotalRecords),
+        active_file: requestedFile,
+        active_table: activeTable,
+        available_tables: availableTables,
+        columns,
+        date_columns: dateColumns,
+        sort_col: actualSortCol,
+        sort_dir: effectiveSortDir,
+        total_matches: totalMatches,
+        page,
+        limit,
+        total_pages: Math.ceil(totalMatches / limit) || 1,
+        rows: paginatedRows,
+      },
+      { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+    );
   } catch (err: any) {
     console.error('Access Hub API Error:', err);
     return NextResponse.json({ success: false, error: err.message }, { status: 500 });
@@ -1017,11 +1061,36 @@ export async function POST(req: NextRequest) {
 
     // 6. إضافة قيد بيانات جديد (Standard Record Add)
     const { file, table, record } = body;
-    if (!file || !table || !record) {
+    if (!file || !table || !record || typeof record !== 'object') {
       return NextResponse.json({ success: false, error: 'بيانات القيد غير مكتملة' }, { status: 400 });
     }
+    const cleanFile = String(file).trim();
+    const cleanTable = String(table).trim();
+    if (cleanFile === 'all' || cleanTable === 'all' || cleanTable === 'all_categories') {
+      return NextResponse.json(
+        { success: false, error: 'يرجى تحديد القسم والصنف قبل حفظ القيد' },
+        { status: 400 }
+      );
+    }
 
-    const newRecord = await addAccessRecord(file, table, record);
+    const sanitizedRecord: Record<string, any> = {};
+    for (const [k, v] of Object.entries(record)) {
+      if (k.startsWith('_adh_')) continue;
+      if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (trimmed !== '') sanitizedRecord[k] = trimmed;
+      } else if (v !== null && v !== undefined) {
+        sanitizedRecord[k] = v;
+      }
+    }
+    if (Object.keys(sanitizedRecord).length === 0) {
+      return NextResponse.json(
+        { success: false, error: 'يرجى ملء حقل واحد على الأقل قبل الحفظ' },
+        { status: 400 }
+      );
+    }
+
+    const newRecord = await addAccessRecord(cleanFile, cleanTable, sanitizedRecord);
     return NextResponse.json({ 
       success: true, 
       message: 'تمت إضافة القيد وحفظه سحابياً بنجاح',

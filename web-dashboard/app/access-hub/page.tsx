@@ -95,9 +95,12 @@ export default function AccessHubPage() {
   const [activeFile, setActiveFile] = useState<string>('all');
   const [activeTable, setActiveTable] = useState<string>('all');
   const [addSelectedTable, setAddSelectedTable] = useState<string>('التجار');
+  const [addSelectedFile, setAddSelectedFile] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [page, setPage] = useState<number>(1);
   const [limit, setLimit] = useState<number>(50);
+  const fetchSeqRef = useRef<number>(0);
 
   // Role & Permissions State (RBAC Engine)
   const [userRole, setUserRole] = useState<'admin' | 'data_entry' | 'viewer'>('data_entry');
@@ -364,10 +367,49 @@ export default function AccessHubPage() {
     }
   }, []);
 
+  // اختيار القسم الافتراضي الأنسب للصنف المختار عند الإضافة من وضع الدمج الشامل
+  const pickDefaultFileForTable = (tbl: string, filesList: FileInfo[]): string => {
+    if (!filesList || filesList.length === 0) return '';
+    const canonTbl = tbl === 'دلالين' ? 'الدلالين' : tbl;
+    if (canonTbl === 'توسيع نطاق') {
+      const expandFile = filesList.find((f) => f.name === 'توسيع نطاق');
+      if (expandFile) return expandFile.name;
+    }
+    const fileHasTable = (f: FileInfo) =>
+      (f.tables || []).some((t) => (t === 'دلالين' ? 'الدلالين' : t) === canonTbl);
+
+    const recentFile = filesList.find((f) => f.name === 'الاسم التجاري 2025 - 2026');
+    if (recentFile && (!canonTbl || canonTbl === 'all' || fileHasTable(recentFile))) {
+      return recentFile.name;
+    }
+    const matched = filesList.find(fileHasTable);
+    return matched ? matched.name : filesList[0].name;
+  };
+
+  const openAddRecordModal = () => {
+    const availTables = (data?.available_tables || []).filter((t) => t !== 'all');
+    const initTable =
+      activeTable && activeTable !== 'all'
+        ? activeTable
+        : addSelectedTable && addSelectedTable !== 'all'
+          ? addSelectedTable
+          : availTables[0] || 'التجار';
+    setAddSelectedTable(initTable);
+    setAddSelectedFile(
+      activeFile !== 'all' ? activeFile : pickDefaultFileForTable(initTable, data?.files || [])
+    );
+    setFormData({});
+    setIsAddModalOpen(true);
+  };
+
   // Fetch data with sorting & cloud params
-  const fetchData = async (isBackground = false) => {
+  const fetchData = async (isBackground = false, overridePage?: number, overrideSearch?: string) => {
+    const seq = ++fetchSeqRef.current;
     if (!isBackground) setLoading(true);
     setError(null);
+
+    const targetPage = overridePage ?? page;
+    const targetSearch = overrideSearch ?? debouncedSearch;
 
     try {
       const guid = typeof window !== 'undefined' ? localStorage.getItem('sharecoc_device_guid') || '' : '';
@@ -376,8 +418,8 @@ export default function AccessHubPage() {
       const params = new URLSearchParams({
         file: activeFile,
         table: activeTable,
-        search: searchQuery,
-        page: page.toString(),
+        search: targetSearch,
+        page: targetPage.toString(),
         limit: limit.toString(),
         sort_dir: sortDir,
         sort_col: sortCol,
@@ -385,12 +427,15 @@ export default function AccessHubPage() {
       });
 
       const res = await fetch(`/api/access-hub?${params.toString()}`, {
+        cache: 'no-store',
         headers: {
           'x-machine-guid': guid,
           ...(isAdminSession ? { 'x-admin-role': 'admin' } : {}),
         },
       });
       const json: ApiResponse = await res.json();
+
+      if (seq !== fetchSeqRef.current) return;
 
       if (json.success) {
         setData(json);
@@ -415,31 +460,43 @@ export default function AccessHubPage() {
         setError(json.error || 'فشل جلب البيانات');
       }
     } catch (err: any) {
+      if (seq !== fetchSeqRef.current) return;
       setError('خطأ في الاتصال بالسحابة: ' + err.message);
     } finally {
-      if (!isBackground) setLoading(false);
+      if (seq === fetchSeqRef.current && !isBackground) setLoading(false);
     }
   };
-
-  useEffect(() => {
-    fetchData();
-  }, [activeFile, activeTable, page, limit, sortDir, sortCol]);
 
   // Handle Search Debounce
   useEffect(() => {
     const handler = setTimeout(() => {
       setPage(1);
-      fetchData();
-    }, 350);
+      setDebouncedSearch(searchQuery);
+    }, 300);
     return () => clearTimeout(handler);
   }, [searchQuery]);
+
+  useEffect(() => {
+    fetchData();
+  }, [activeFile, activeTable, page, limit, sortDir, sortCol, debouncedSearch]);
 
   // Realtime Cloud Auto-Sync Polling
   useEffect(() => {
     const interval = setInterval(async () => {
       if (!lastSig) return;
       try {
-        const res = await fetch(`/api/access-hub?sig=${lastSig}`);
+        const guid = typeof window !== 'undefined' ? localStorage.getItem('sharecoc_device_guid') || '' : '';
+        const isAdminSession = typeof window !== 'undefined' && localStorage.getItem('sharecoc_admin_session') === 'true';
+        const res = await fetch(
+          `/api/access-hub?sig=${encodeURIComponent(lastSig)}&check_only=1&guid=${encodeURIComponent(guid)}`,
+          {
+            cache: 'no-store',
+            headers: {
+              'x-machine-guid': guid,
+              ...(isAdminSession ? { 'x-admin-role': 'admin' } : {}),
+            },
+          }
+        );
         const check = await res.json();
         if (check.changed) {
           setAutoSyncMessage('تم استلام تحديث حي فوري من السحابة!');
@@ -452,7 +509,7 @@ export default function AccessHubPage() {
     }, 5000);
 
     return () => clearInterval(interval);
-  }, [lastSig, activeFile, activeTable, page, limit, searchQuery, sortDir, sortCol]);
+  }, [lastSig, activeFile, activeTable, page, limit, debouncedSearch, sortDir, sortCol]);
 
   // Export to Excel / CSV
   const handleExportCSV = () => {
@@ -483,22 +540,39 @@ export default function AccessHubPage() {
   // Submit Add Record
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeTable) return;
     if (userRole === 'viewer') {
       alert('عفواً، لا تملك صلاحية إضافة قيود. حساب هذا الجهاز مفعل بصلاحية (مستعلم فقط للقراءة).');
       return;
     }
+    const hasAnyValue = Object.entries(formData).some(
+      ([k, v]) => !k.startsWith('_adh_') && v !== null && v !== undefined && String(v).trim() !== ''
+    );
+    if (!hasAnyValue) {
+      alert('يرجى ملء حقل واحد على الأقل قبل حفظ القيد.');
+      return;
+    }
+
+    const availTables = (data?.available_tables || []).filter((t) => t !== 'all');
+    const targetTable =
+      activeTable && activeTable !== 'all'
+        ? activeTable
+        : addSelectedTable && addSelectedTable !== 'all'
+          ? addSelectedTable
+          : availTables[0] || 'التجار';
+    const targetFile =
+      activeFile !== 'all'
+        ? activeFile
+        : addSelectedFile || pickDefaultFileForTable(targetTable, data?.files || []);
+
+    if (!targetFile || !targetTable || targetFile === 'all' || targetTable === 'all') {
+      alert('يرجى تحديد القسم والصنف قبل حفظ القيد.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       const guid = typeof window !== 'undefined' ? localStorage.getItem('sharecoc_device_guid') || '' : '';
       const isAdminSession = typeof window !== 'undefined' && localStorage.getItem('sharecoc_admin_session') === 'true';
-      const targetTable = (activeTable === 'all' ? (addSelectedTable || 'التجار') : activeTable);
-      const targetFile =
-        activeFile !== 'all'
-          ? activeFile
-          : targetTable === 'توسيع نطاق'
-            ? 'توسيع نطاق'
-            : (data?.files[0]?.name || '');
       const res = await fetch('/api/access-hub', {
         method: 'POST',
         headers: { 
@@ -517,7 +591,8 @@ export default function AccessHubPage() {
       if (resJson.success) {
         setIsAddModalOpen(false);
         setFormData({});
-        fetchData();
+        setPage(1);
+        fetchData(false, 1);
         setAutoSyncMessage('تمت إضافة القيد بنجاح ومزامنته سحابياً مع الجميع');
         setTimeout(() => setAutoSyncMessage(null), 3500);
       } else {
@@ -1319,7 +1394,7 @@ export default function AccessHubPage() {
         <div className="flex items-center gap-2 shrink-0">
           {userRole !== 'viewer' && (
             <button
-              onClick={() => { setFormData({}); setIsAddModalOpen(true); }}
+              onClick={openAddRecordModal}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-[#14372e] hover:bg-[#1a473b] text-white rounded-lg text-xs font-bold transition shadow-2xs cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5 text-[#ecd58a]" />
@@ -1426,7 +1501,7 @@ export default function AccessHubPage() {
           <div className="flex items-center gap-1 shrink-0">
             {userRole !== 'viewer' && (
               <button
-                onClick={() => { setFormData({}); setIsAddModalOpen(true); }}
+                onClick={openAddRecordModal}
                 className="flex items-center gap-1 px-2.5 py-1 bg-[#14372e] text-white rounded-lg text-[11px] font-bold shadow-2xs shrink-0"
               >
                 <Plus className="w-3.5 h-3.5 text-[#ecd58a]" />
@@ -1977,17 +2052,40 @@ export default function AccessHubPage() {
             </div>
 
             <form onSubmit={handleAddSubmit} className="flex-1 overflow-y-auto p-5 space-y-3.5">
-              {activeTable === 'all' && (
+              {(!activeTable || activeTable === 'all') && (
                 <div className="space-y-1 bg-[#EDF5F2] p-3 rounded-xl border border-[#14372e]/20">
                   <label className="text-xs font-bold text-[#14372e]">حدد صنف / فئة القيد المراد إضافته:</label>
                   <select
                     value={addSelectedTable}
-                    onChange={(e) => setAddSelectedTable(e.target.value)}
+                    onChange={(e) => {
+                      const nextTbl = e.target.value;
+                      setAddSelectedTable(nextTbl);
+                      if (activeFile === 'all') {
+                        setAddSelectedFile(pickDefaultFileForTable(nextTbl, data?.files || []));
+                      }
+                    }}
                     className="w-full px-3 py-2 text-xs bg-white border border-[#D0D5DD] rounded-lg text-[#14372e] font-bold outline-none"
                   >
-                    {(data?.available_tables || []).map((tbl) => (
+                    {(data?.available_tables || []).filter((t) => t !== 'all').map((tbl) => (
                       <option key={tbl} value={tbl}>
                         {TABLE_META[tbl]?.icon || '🏷️'} {TABLE_META[tbl]?.title || tbl}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {activeFile === 'all' && (
+                <div className="space-y-1 bg-[#F7F8FA] p-3 rounded-xl border border-[#D0D5DD]">
+                  <label className="text-xs font-bold text-[#14372e]">📁 القسم / قاعدة البيانات المراد الحفظ فيها:</label>
+                  <select
+                    value={addSelectedFile}
+                    onChange={(e) => setAddSelectedFile(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-[#D0D5DD] rounded-lg text-[#14372e] font-bold outline-none"
+                  >
+                    {(data?.files || []).map((f) => (
+                      <option key={f.name} value={f.name}>
+                        📁 {f.name}
                       </option>
                     ))}
                   </select>

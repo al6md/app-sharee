@@ -122,30 +122,67 @@ def get_all_local_data_dirs() -> list[Path]:
         return [appdata_dir]
     return existing
 
+def _mutations_rank(mut: dict, path: Path) -> tuple:
+    """ترتيب ملفات mutations.json حسب الأحدث والأكثر اكتمالاً"""
+    last_sync = str(mut.get("last_sync") or "")
+    entry_count = len(mut.get("adds", [])) + len(mut.get("updates", {}))
+    try:
+        mtime = path.stat().st_mtime
+    except Exception:
+        mtime = 0.0
+    return (last_sync, entry_count, mtime)
+
+
 def load_local_mutations(local_dir=None) -> dict:
-    """تحميل سجل الطفرات والتعديلات المخزنة محلياً"""
-    if local_dir is None:
-        local_dir = get_local_data_dir()
-    mut_path = local_dir / "mutations.json"
+    """تحميل أحدث سجل للطفرات والتعديلات من المجلد المحلي أو AppData"""
     default_mut = {"adds": [], "updates": {}, "deletes": [], "added_columns": {}, "deleted_columns": {}, "column_orders": {}, "roles": {}}
-    if mut_path.exists():
-        data = get_cached_json_file(mut_path)
-        if isinstance(data, dict):
-            return data
-    return default_mut
+    candidates = []
+    if local_dir is not None:
+        candidates.append(Path(local_dir) / "mutations.json")
+    else:
+        candidates.append(get_local_data_dir() / "mutations.json")
+    appdata_mut = _get_writable_appdata_hub_dir() / "mutations.json"
+    if all(str(appdata_mut) != str(c) for c in candidates):
+        candidates.append(appdata_mut)
+
+    best_data = None
+    best_rank = None
+    for mp in candidates:
+        if mp.exists():
+            try:
+                data = get_cached_json_file(mp)
+                if isinstance(data, dict):
+                    rank = _mutations_rank(data, mp)
+                    if best_rank is None or rank > best_rank:
+                        best_rank = rank
+                        best_data = data
+            except Exception:
+                pass
+    return best_data if best_data is not None else default_mut
+
 
 def save_local_mutations(mutations: dict, local_dir=None):
-    """حفظ سجل الطفرات والتعديلات محلياً وتحديث كاش الذاكرة لكافة المجلدات المحلية النشطة"""
+    """حفظ سجل الطفرات والتعديلات محلياً بشكل ذري وتحديث كاش الذاكرة لكافة المجلدات النشطة"""
     dirs_to_update = get_all_local_data_dirs()
-    if local_dir and local_dir not in dirs_to_update:
-        dirs_to_update.append(local_dir)
+    appdata_dir = _get_writable_appdata_hub_dir()
+    for extra in (local_dir, appdata_dir):
+        if extra is not None:
+            try:
+                extra_p = Path(extra)
+                if all(str(extra_p.resolve()) != str(d.resolve()) for d in dirs_to_update):
+                    dirs_to_update.append(extra_p)
+            except Exception:
+                if extra not in dirs_to_update:
+                    dirs_to_update.append(extra)
 
     for d in dirs_to_update:
         try:
             d.mkdir(parents=True, exist_ok=True)
             mp = d / "mutations.json"
-            with open(mp, "w", encoding="utf-8") as f:
+            tmp_mp = d / "mutations.json.tmp"
+            with open(tmp_mp, "w", encoding="utf-8") as f:
                 json.dump(mutations, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_mp, mp)
             # تحديث كاش الذاكرة الفوري
             path_str = str(mp.resolve())
             try:
@@ -238,6 +275,97 @@ TABLE_DISPLAY_META = {
     "الشطب": ("🚫", "الشطب"),
     "توسيع نطاق": ("🛡️", "توسيع نطاق"),
 }
+
+def canon_table(name) -> str:
+    """توحيد اسم جدول الدلالين (دلالين / الدلالين) عند الدمج والبحث"""
+    s = str(name or "").strip()
+    return "الدلالين" if s == "دلالين" else s
+
+
+def normalize_arabic(text) -> str:
+    """تطبيع النص العربي لضمان تطابق البحث (ة/ه، أ/إ/آ/ا، ى/ي/ی، الكاف، التشكيل، المسافات)"""
+    if text is None:
+        return ""
+    s = str(text).lower()
+    s = re.sub(r"[أإآٱ]", "ا", s)
+    s = re.sub(r"[ةۀە]", "ه", s)
+    s = re.sub(r"[ىيیئ]", "ي", s)
+    s = s.replace("ک", "ك").replace("ؤ", "و")
+    s = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+TABLE_SEARCH_ALIASES = {
+    "الصيدليات": ["صيدليه", "الصيدليه", "صيدليات", "الصيدليات", "صيدل"],
+    "الفنادق": ["فندق", "الفندق", "فنادق", "الفنادق"],
+    "المطاعم": ["مطعم", "المطعم", "مطاعم", "المطاعم"],
+    "المقاهي": ["مقهي", "المقهي", "مقاهي", "المقاهي", "كوفي"],
+    "المعامل": ["معمل", "المعمل", "معامل", "المعامل"],
+    "الشركات": ["شركه", "الشركه", "شركات", "الشركات"],
+    "الدلالين": ["دلال", "الدلال", "دلالين", "الدلالين", "دلاليه"],
+    "دلالين": ["دلال", "الدلال", "دلالين", "الدلالين", "دلاليه"],
+    "الساحات": ["ساحه", "الساحه", "ساحات", "الساحات"],
+    "التجار": ["تاجر", "التاجر", "تجار", "التجار"],
+    "توسيع نطاق": ["توسيع", "نطاق", "حمايه"],
+    "التعديل": ["تعديل", "التعديل"],
+    "الشطب": ["شطب", "الشطب"],
+}
+
+
+def row_matches_search(row: dict, search_tokens: list[str]) -> bool:
+    """التحقق من مطابقة كافة كلمات البحث المطبّعة لحقول القيد أو اسم الجدول/القسم أو مرادفاته"""
+    if not search_tokens:
+        return True
+    row_table_norm = normalize_arabic(row.get("_adh_table"))
+    row_file_norm = normalize_arabic(row.get("_adh_file"))
+    table_aliases = TABLE_SEARCH_ALIASES.get(row_table_norm, [])
+    row_values = []
+    for k, v in row.items():
+        if not str(k).startswith("_adh_") and v is not None:
+            nv = normalize_arabic(v)
+            if nv:
+                row_values.append(nv)
+
+    for token in search_tokens:
+        if token in row_table_norm or token in row_file_norm:
+            continue
+        if any(token in alias for alias in table_aliases):
+            continue
+        if any(token in val for val in row_values):
+            continue
+        return False
+    return True
+
+
+def pick_default_file_for_table(table_name: str, files_list: list) -> str:
+    """اختيار القسم الأنسب افتراضياً للصنف المحدد عند الإضافة من وضع الدمج الشامل"""
+    if not files_list:
+        return ""
+    canon_tbl = canon_table(table_name)
+    if canon_tbl == "توسيع نطاق":
+        for f in files_list:
+            fname = f.get("name", "") if isinstance(f, dict) else str(f)
+            if fname == "توسيع نطاق":
+                return fname
+
+    def _has_tbl(f_obj):
+        if not isinstance(f_obj, dict):
+            return False
+        return any(canon_table(t) == canon_tbl for t in f_obj.get("tables", []))
+
+    for f in files_list:
+        if isinstance(f, dict) and f.get("name") == "الاسم التجاري 2025 - 2026":
+            if not canon_tbl or canon_tbl == "all" or _has_tbl(f):
+                return f["name"]
+
+    for f in files_list:
+        if _has_tbl(f):
+            return f["name"]
+
+    first = files_list[0]
+    return first.get("name", "") if isinstance(first, dict) else str(first)
+
 
 def sort_tables_by_priority(tables):
     """ترتيب الجداول ترتيباً منطقياً معتمداً لغرفة التجارة يبدأ بالتجار ثم الشركات ثم الدلالين"""
@@ -575,15 +703,28 @@ class DataLoaderThread(QThread):
 
         req_file = self.file_name
         req_table = self.table_name
-        search = self.search_query.strip().lower()
+        search = self.search_query.strip()
+        search_tokens = [t for t in normalize_arabic(search).split() if t]
 
-        # قراءة الطفرات السحابية المخزنة محلياً إن وجدت
-        mutations = {"adds": [], "updates": {}, "deletes": [], "added_columns": {}, "deleted_columns": {}}
-        mut_path = local_dir / "mutations.json"
-        if mut_path.exists():
-            cached_mut = get_cached_json_file(mut_path)
-            if cached_mut:
-                mutations = cached_mut
+        # قراءة أحدث سجل للطفرات السحابية المخزنة محلياً
+        mutations = load_local_mutations(local_dir)
+        deleted_sections = set(mutations.get("deleted_sections") or [])
+        custom_sections = mutations.get("custom_sections") or []
+
+        # دمج الملفات الأساسية والأقسام المخصصة مع استبعاد المحذوفة
+        base_files = [f for f in idx.get("files", []) if f.get("name") not in deleted_sections]
+        seen_fnames = {f.get("name") for f in base_files}
+        for cs in custom_sections:
+            cs_name = cs.get("name")
+            if cs_name and cs_name not in seen_fnames and cs_name not in deleted_sections:
+                base_files.append({
+                    "name": cs_name,
+                    "tables": list(cs.get("tables") or ["التجار", "الشركات", "الدلالين", "التعديل", "الشطب"]),
+                    "table_counts": dict(cs.get("table_counts") or {}),
+                    "total_rows": int(cs.get("total_rows") or 0),
+                    "size_kb": cs.get("size_kb", 0.1),
+                })
+                seen_fnames.add(cs_name)
 
         rows = []
         columns = []
@@ -593,12 +734,12 @@ class DataLoaderThread(QThread):
 
         if req_file == "all":
             tables_set = set()
-            for f in idx.get("files", []):
+            for f in base_files:
                 for t in f.get("tables", []):
-                    tables_set.add(t)
+                    tables_set.add(canon_table(t))
             for a in mutations.get("adds", []):
                 if a.get("_adh_table"):
-                    tables_set.add(a["_adh_table"])
+                    tables_set.add(canon_table(a["_adh_table"]))
             available_tables = sort_tables_by_priority(list(tables_set))
 
             cols_order = []
@@ -606,7 +747,7 @@ class DataLoaderThread(QThread):
 
             if is_all_tables:
                 req_table = "all"
-                for f in idx.get("files", []):
+                for f in base_files:
                     fpath = local_dir / f"{f['name']}.json"
                     data = get_cached_json_file(fpath)
                     if not data:
@@ -619,16 +760,21 @@ class DataLoaderThread(QThread):
                                 cols_order.append(c)
 
                     for tbl_name, tbl_rows in data.get("tables", {}).items():
-                        for r in tbl_rows:
+                        for row_idx, r in enumerate(tbl_rows):
                             r_copy = dict(r)
                             r_copy["_adh_file"] = f["name"]
-                            r_copy["_adh_table"] = tbl_name
+                            r_copy["_adh_table"] = canon_table(tbl_name)
+                            if not r_copy.get("_adh_id"):
+                                r_copy["_adh_id"] = f"{f['name']}_{tbl_name}_{row_idx}"
+                            raw_key_id = r.get("ID") or r.get("id") or r.get("ت")
+                            if raw_key_id is not None and str(raw_key_id).strip() != "":
+                                r_copy["_legacy_adh_id"] = f"{f['name']}:{tbl_name}:{raw_key_id}"
                             rows.append(r_copy)
 
                 columns = cols_order
             else:
                 target_tables = ["الدلالين", "دلالين"] if req_table in ("الدلالين", "دلالين") else [req_table]
-                for f in idx.get("files", []):
+                for f in base_files:
                     fpath = local_dir / f"{f['name']}.json"
                     data = get_cached_json_file(fpath)
                     if not data:
@@ -641,10 +787,15 @@ class DataLoaderThread(QThread):
                                 cols_seen.add(c)
                                 cols_order.append(c)
 
-                        for r in data.get("tables", {}).get(tt, []):
+                        for row_idx, r in enumerate(data.get("tables", {}).get(tt, [])):
                             r_copy = dict(r)
                             r_copy["_adh_file"] = f["name"]
-                            r_copy["_adh_table"] = tt
+                            r_copy["_adh_table"] = canon_table(tt)
+                            if not r_copy.get("_adh_id"):
+                                r_copy["_adh_id"] = f"{f['name']}_{tt}_{row_idx}"
+                            raw_key_id = r.get("ID") or r.get("id") or r.get("ت")
+                            if raw_key_id is not None and str(raw_key_id).strip() != "":
+                                r_copy["_legacy_adh_id"] = f"{f['name']}:{tt}:{raw_key_id}"
                             rows.append(r_copy)
 
                 columns = cols_order
@@ -652,9 +803,24 @@ class DataLoaderThread(QThread):
             fpath = local_dir / f"{req_file}.json"
             data = get_cached_json_file(fpath)
             if not data:
-                return None
+                cs_obj = next((cs for cs in custom_sections if cs.get("name") == req_file), None)
+                if not cs_obj:
+                    return None
+                cs_tables = cs_obj.get("tables") or ["التجار", "الشركات", "الدلالين", "التعديل", "الشطب"]
+                default_cols = [
+                    "اسم التاجر", "الاسم التجاري", "صاحب الاسم التجاري",
+                    "العمل", "الصنف", "الدرجة", "الهاتف", "العنوان", "تاريخ التسجيل"
+                ]
+                data = {
+                    "tables": {t: [] for t in cs_tables},
+                    "columns": {t: list(default_cols) for t in cs_tables},
+                }
 
-            available_tables = sort_tables_by_priority(list(data.get("tables", {}).keys()))
+            file_tables_set = set(data.get("tables", {}).keys())
+            for a in mutations.get("adds", []):
+                if a.get("_adh_file") == req_file and a.get("_adh_table"):
+                    file_tables_set.add(a["_adh_table"])
+            available_tables = sort_tables_by_priority(list(file_tables_set))
             cols_order = []
             cols_seen = set()
 
@@ -667,27 +833,37 @@ class DataLoaderThread(QThread):
                             cols_order.append(c)
 
                 for tbl_name, tbl_rows in data.get("tables", {}).items():
-                    for r in tbl_rows:
+                    for row_idx, r in enumerate(tbl_rows):
                         r_copy = dict(r)
                         r_copy["_adh_file"] = req_file
                         r_copy["_adh_table"] = tbl_name
+                        if not r_copy.get("_adh_id"):
+                            r_copy["_adh_id"] = f"{req_file}_{tbl_name}_{row_idx}"
+                        raw_key_id = r.get("ID") or r.get("id") or r.get("ت")
+                        if raw_key_id is not None and str(raw_key_id).strip() != "":
+                            r_copy["_legacy_adh_id"] = f"{req_file}:{tbl_name}:{raw_key_id}"
                         rows.append(r_copy)
 
                 columns = cols_order
             else:
                 if req_table in ("الدلالين", "دلالين"):
-                    if "الدلالين" in data.get("tables", {}):
+                    if "الدلالين" in file_tables_set:
                         req_table = "الدلالين"
-                    elif "دلالين" in data.get("tables", {}):
+                    elif "دلالين" in file_tables_set:
                         req_table = "دلالين"
-                elif not req_table or req_table not in data.get("tables", {}):
+                elif not req_table or req_table not in file_tables_set:
                     req_table = available_tables[0] if available_tables else ""
 
                 columns = list(data.get("columns", {}).get(req_table, []))
-                for r in data.get("tables", {}).get(req_table, []):
+                for row_idx, r in enumerate(data.get("tables", {}).get(req_table, [])):
                     r_copy = dict(r)
                     r_copy["_adh_file"] = req_file
                     r_copy["_adh_table"] = req_table
+                    if not r_copy.get("_adh_id"):
+                        r_copy["_adh_id"] = f"{req_file}_{req_table}_{row_idx}"
+                    raw_key_id = r.get("ID") or r.get("id") or r.get("ت")
+                    if raw_key_id is not None and str(raw_key_id).strip() != "":
+                        r_copy["_legacy_adh_id"] = f"{req_file}:{req_table}:{raw_key_id}"
                     rows.append(r_copy)
 
         # دمج الحقول المضافة والمحذوفة
@@ -742,34 +918,43 @@ class DataLoaderThread(QThread):
 
         filtered_rows = []
         for r in rows:
-            r_id = r.get("_adh_id") or f"{r.get('_adh_file')}:{r.get('_adh_table')}:{r.get('ID') or r.get('id') or r.get('ت')}"
-            if r_id in deleted_ids:
+            r_id = r.get("_adh_id")
+            legacy_id = r.pop("_legacy_adh_id", None)
+            if r_id in deleted_ids or (legacy_id and legacy_id in deleted_ids):
                 continue
             merged = dict(r)
+            if legacy_id and legacy_id in updates:
+                merged.update(updates[legacy_id])
             if r_id in updates:
                 merged.update(updates[r_id])
             merged["_adh_id"] = r_id
-            if search:
-                match = any(v and search in str(v).lower() for k, v in merged.items() if not k.startswith("_adh_"))
-                if not match:
-                    continue
+            if search_tokens and not row_matches_search(merged, search_tokens):
+                continue
             filtered_rows.append(merged)
 
         # إضافة السجلات الجديدة (الحفاظ على أسبقية السجلات الأحدث في قمة الجدول 100% مطابقاً لمنصة الويب)
         relevant_adds = []
+        canon_req_table = canon_table(req_table)
         for a in mutations.get("adds", []):
-            if req_file == "all" or a.get("_adh_file") == req_file:
-                if req_table == "all" or a.get("_adh_table") == req_table:
+            a_file = a.get("_adh_file")
+            a_table = a.get("_adh_table")
+            if req_file == "all" or a_file == req_file:
+                matches_tbl = (
+                    req_table == "all"
+                    or a_table == req_table
+                    or canon_table(a_table) == canon_req_table
+                )
+                if matches_tbl:
                     a_id = a.get("_adh_id")
                     if a_id and a_id in deleted_ids:
                         continue
                     merged = dict(a)
+                    if req_file == "all":
+                        merged["_adh_table"] = canon_table(a_table)
                     if a_id and a_id in updates:
                         merged.update(updates[a_id])
-                    if search:
-                        match = any(v and search in str(v).lower() for k, v in merged.items() if not k.startswith("_adh_"))
-                        if not match:
-                            continue
+                    if search_tokens and not row_matches_search(merged, search_tokens):
+                        continue
                     relevant_adds.append(merged)
 
         # دمج السجلات المضافة في قمة الجدول بحيث يظهر القيد المضاف حديثاً كأول قيد #1
@@ -800,7 +985,7 @@ class DataLoaderThread(QThread):
 
         # حساب الإحصائيات الحية للأقسام والجداول محلياً
         file_map = {}
-        for f in idx.get("files", []):
+        for f in base_files:
             file_map[f["name"]] = {
                 "name": f["name"],
                 "tables": list(f.get("tables", [])),
@@ -864,7 +1049,7 @@ class DataLoaderThread(QThread):
 
 class RecordFormDialog(QDialog):
     """نافذة لإضافة أو تعديل قيد بتصميم عصري مطابق لموقع الويب (شبكة من عمودين وإخفاء الحقول الفارغة تلقائياً)"""
-    def __init__(self, title, columns, initial_data=None, files_list=None, parent=None, default_file=None):
+    def __init__(self, title, columns, initial_data=None, files_list=None, parent=None, default_file=None, tables_list=None, default_table=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(680, 700)
@@ -872,11 +1057,13 @@ class RecordFormDialog(QDialog):
         # تصفية الحقول وترتيبها بالأولوية الذكية المطابقة للويب
         self.columns = sort_columns_by_priority([c for c in columns if not c.startswith("_adh_")])
         self.files_list = files_list or []
+        self.tables_list = [t for t in (tables_list or []) if t and t != "all"]
         self.initial_data = initial_data
         self.inputs = {}
         self.empty_card_widgets = []
         self.show_empty_fields = False
         self.selected_file = None
+        self._user_picked_file = False
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -886,6 +1073,38 @@ class RecordFormDialog(QDialog):
         header.setFont(QFont("IBM Plex Sans Arabic", 11, QFont.Weight.Bold))
         header.setStyleSheet("color: #14372e; padding-bottom: 6px; border-bottom: 2px solid #c59b27;")
         layout.addWidget(header)
+
+        # اختيار الصنف / الجدول في حالة الإضافة من وضع "جميع الأصناف"
+        if self.tables_list and initial_data is None:
+            tbl_box = QVBoxLayout()
+            tbl_box.setSpacing(4)
+            lbl_tbl = QLabel("🏷️ الصنف / الجدول:")
+            lbl_tbl.setFont(QFont("IBM Plex Sans Arabic", 9, QFont.Weight.Bold))
+            lbl_tbl.setStyleSheet("color: #344054;")
+            tbl_box.addWidget(lbl_tbl)
+
+            self.table_combo = QComboBox()
+            self.table_combo.setFont(QFont("IBM Plex Sans Arabic", 9))
+            self.table_combo.setStyleSheet("""
+                QComboBox {
+                    background: #EDF5F2;
+                    border: 1.5px solid #14372e;
+                    border-radius: 6px;
+                    padding: 6px 12px;
+                    font-weight: bold;
+                    color: #14372e;
+                }
+            """)
+            for t in self.tables_list:
+                icon, disp = TABLE_DISPLAY_META.get(t, ("🏷️", t))
+                self.table_combo.addItem(f"{icon} {disp}", t)
+            if default_table:
+                idx = self.table_combo.findData(default_table)
+                if idx >= 0:
+                    self.table_combo.setCurrentIndex(idx)
+            self.table_combo.currentIndexChanged.connect(self._on_table_combo_changed)
+            tbl_box.addWidget(self.table_combo)
+            layout.addLayout(tbl_box)
 
         # اختيار الملف في حالة الإضافة وفي وضع الدمج الشامل
         if self.files_list and initial_data is None:
@@ -911,10 +1130,14 @@ class RecordFormDialog(QDialog):
             for f in self.files_list:
                 fname = f.get("name", "") if isinstance(f, dict) else str(f)
                 self.file_combo.addItem(fname)
-            if default_file:
-                idx = self.file_combo.findText(default_file)
+            resolved_default = default_file
+            if not resolved_default and hasattr(self, "table_combo"):
+                resolved_default = pick_default_file_for_table(self.table_combo.currentData(), self.files_list)
+            if resolved_default:
+                idx = self.file_combo.findText(resolved_default)
                 if idx >= 0:
                     self.file_combo.setCurrentIndex(idx)
+            self.file_combo.activated.connect(self._on_file_manually_changed)
             file_box.addWidget(self.file_combo)
             layout.addLayout(file_box)
 
@@ -1154,12 +1377,29 @@ class RecordFormDialog(QDialog):
                 }
             """)
 
+    def _on_file_manually_changed(self):
+        self._user_picked_file = True
+
+    def _on_table_combo_changed(self):
+        if self._user_picked_file or not hasattr(self, 'file_combo') or not hasattr(self, 'table_combo'):
+            return
+        suggested = pick_default_file_for_table(self.table_combo.currentData(), self.files_list)
+        if suggested:
+            idx = self.file_combo.findText(suggested)
+            if idx >= 0:
+                self.file_combo.setCurrentIndex(idx)
+
     def get_data(self):
         return {col: self.inputs[col].text().strip() for col in self.columns if col in self.inputs}
 
     def get_target_file(self):
         if hasattr(self, 'file_combo'):
             return self.file_combo.currentText()
+        return None
+
+    def get_target_table(self):
+        if hasattr(self, 'table_combo'):
+            return self.table_combo.currentData()
         return None
 
 class AddColumnDialog(QDialog):
@@ -1737,21 +1977,9 @@ class AccessHubWidget(QWidget):
         super().__init__(parent)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
-        # تحديد القسم الافتراضي من أول ملف محلي متاح
-        init_file = "all"
-        local_dir = get_local_data_dir()
-        idx_p = local_dir / "index.json"
-        if idx_p.exists():
-            try:
-                with open(idx_p, "r", encoding="utf-8") as f:
-                    _idx = json.load(f)
-                    if _idx.get("files"):
-                        init_file = _idx["files"][0]["name"]
-            except Exception:
-                pass
-
-        self.active_file = init_file
-        self.active_table = ""
+        # التهيئة الافتراضية على وضع الدمج الشامل (كافة الأقسام والأصناف) مطابقاً لمنصة الويب
+        self.active_file = "all"
+        self.active_table = "all"
         self.current_page = 1
         self.limit = 50
         self.sort_dir = "none"  # "none", "desc", "asc"
@@ -1767,7 +1995,7 @@ class AccessHubWidget(QWidget):
         # إدارة المزامنة السحابية اللحظية التلقائية (تُفعّل فقط بعد فتح واعتماد مركز Access)
         self.sync_worker = None
         self.cloud_sync_timer = QTimer(self)
-        self.cloud_sync_timer.setInterval(60000)
+        self.cloud_sync_timer.setInterval(20000)
         self.cloud_sync_timer.timeout.connect(lambda: self._start_background_sync(force=False))
 
         self._build_ui()
@@ -2644,11 +2872,11 @@ class AccessHubWidget(QWidget):
             files = [f for f in files if f.get("name") in allowed_sections]
         if files and self.combo_file.count() == 0:
             self.combo_file.blockSignals(True)
+            # وضع الدمج الشامل أولاً مطابقاً لمنصة الويب
+            self.combo_file.addItem("🌐 الدمج الشامل (كافة الأقسام)", "all")
             for f in files:
                 fname = f["name"]
                 self.combo_file.addItem(f"📁 {fname}", fname)
-            # إضافة خيار الدمج الشامل
-            self.combo_file.addItem("🌐 الدمج الشامل (كافة الأقسام)", "all")
 
             # تحديد القسم النشط
             cur_f = data.get("active_file", self.active_file)
@@ -3377,7 +3605,7 @@ class AccessHubWidget(QWidget):
                 QMessageBox.critical(self, "خطأ", f"تعذر الاتصال بالسحابة: {e}")
 
     def _on_add_clicked(self):
-        """إضافة قيد جديد مع إمكانية تحديد الملف إذا كان في وضع الدمج الشامل"""
+        """إضافة قيد جديد مع إمكانية تحديد القسم والصنف إذا كان في وضع الدمج الشامل"""
         if getattr(self, "user_role", "data_entry") == "viewer":
             QMessageBox.warning(self, "صلاحية محجوبة", "عفواً، لا تملك صلاحية إضافة قيود.\nحساب هذا الجهاز مفعل بصلاحية (مستعلم فقط - للقراءة والاستعلام).")
             return
@@ -3385,16 +3613,36 @@ class AccessHubWidget(QWidget):
             return
         cols = self.current_data["columns"]
         files = self.current_data.get("files", [])
-        default_target = "توسيع نطاق" if (self.active_file == "all" and self.active_table == "توسيع نطاق") else None
-        dlg = RecordFormDialog(f"إضافة قيد جديد في جدول ({self.active_table})", cols, files_list=files if self.active_file == "all" else None, parent=self, default_file=default_target)
+        avail_tables = [t for t in self.current_data.get("available_tables", []) if t != "all"]
+        need_table_picker = self.active_table in ("", "all")
+        default_tbl = (avail_tables[0] if avail_tables else "التجار") if need_table_picker else self.active_table
+        default_target = pick_default_file_for_table(default_tbl, files) if self.active_file == "all" else self.active_file
+        dlg_title = "إضافة قيد جديد (جميع الأصناف)" if need_table_picker else f"إضافة قيد جديد في جدول ({self.active_table})"
+        dlg = RecordFormDialog(
+            dlg_title,
+            cols,
+            files_list=files if self.active_file == "all" else None,
+            parent=self,
+            default_file=default_target,
+            tables_list=avail_tables if need_table_picker else None,
+            default_table=default_tbl,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            new_data = dlg.get_data()
-            target_file = dlg.get_target_file() or (self.active_file if self.active_file != "all" else self.current_data["files"][0]["name"])
+            raw_data = dlg.get_data()
+            new_data = {k: v for k, v in raw_data.items() if v is not None and str(v).strip() != ""}
+            if not new_data:
+                QMessageBox.warning(self, "تنبيه", "يرجى ملء حقل واحد على الأقل قبل حفظ القيد.")
+                return
+            target_table = dlg.get_target_table() or (self.active_table if self.active_table not in ("", "all") else (avail_tables[0] if avail_tables else "التجار"))
+            target_file = dlg.get_target_file() or (self.active_file if self.active_file != "all" else pick_default_file_for_table(target_table, files))
+            if not target_file or target_file == "all" or not target_table or target_table == "all":
+                QMessageBox.warning(self, "تنبيه", "يرجى تحديد القسم والصنف قبل حفظ القيد.")
+                return
             try:
                 my_guid = get_desktop_machine_guid()
                 r = requests.post(CLOUD_API_URL, json={
                     "file": target_file,
-                    "table": self.active_table,
+                    "table": target_table,
                     "record": new_data,
                     "guid": my_guid,
                 }, headers={"x-machine-guid": my_guid}, timeout=10)
@@ -3408,14 +3656,16 @@ class AccessHubWidget(QWidget):
                     if not created_record or not isinstance(created_record, dict):
                         import time, random
                         created_record = dict(new_data)
-                        created_record["_adh_id"] = f"{target_file}_{self.active_table}_{int(time.time()*1000)}_{random.randint(1000, 9999)}"
+                        created_record["_adh_id"] = f"{target_file}_{target_table}_{int(time.time()*1000)}_{random.randint(1000, 9999)}"
                         created_record["_adh_file"] = target_file
-                        created_record["_adh_table"] = self.active_table
+                        created_record["_adh_table"] = target_table
                         created_record["_adh_created_at"] = datetime.now(timezone.utc).isoformat()
 
                     self._apply_local_add(created_record)
+                    self.current_page = 1
                     QMessageBox.information(self, "نجاح", "تمت إضافة القيد بنجاح ومزامنته سحابياً لجميع الأجهزة.")
                     self.load_data()
+                    self._start_background_sync(force=True)
                 else:
                     QMessageBox.warning(self, "تنبيه", f"فشل الحفظ: {r.text}")
             except Exception as e:

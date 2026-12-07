@@ -235,7 +235,7 @@ function countMutationEntries(m: any): number {
   return addsCount + updatesCount;
 }
 
-let _memoryCache: { data: AccessMutations; ts: number; mtimeMs: number } | null = null;
+let _memoryCache: { data: AccessMutations; ts: number; mtimeMs: number; size: number } | null = null;
 const CACHE_TTL_MS = 6000;
 let _mutationsQueue: Promise<any> = Promise.resolve();
 let _seedCheckedOnce = false;
@@ -324,6 +324,7 @@ function readMutationsFromDiskSync(): AccessMutations {
     data: normalized,
     ts: Date.now(),
     mtimeMs: stat ? stat.mtimeMs : 0,
+    size: stat ? stat.size : 0,
   };
   return normalized;
 }
@@ -340,6 +341,7 @@ function writeMutationsToDiskSync(mutations: AccessMutations): AccessMutations {
     data: normalized,
     ts: Date.now(),
     mtimeMs: stat.mtimeMs,
+    size: stat.size,
   };
   return normalized;
 }
@@ -351,11 +353,13 @@ export async function getAccessHubMutations(
   const now = Date.now();
   const stat = fs.existsSync(ACCESS_MUTATIONS_PATH) ? fs.statSync(ACCESS_MUTATIONS_PATH) : null;
   const diskMtime = stat ? stat.mtimeMs : 0;
+  const diskSize = stat ? stat.size : 0;
 
   if (
     !forceRefresh &&
     _memoryCache &&
     _memoryCache.mtimeMs === diskMtime &&
+    _memoryCache.size === diskSize &&
     now - _memoryCache.ts < CACHE_TTL_MS
   ) {
     return { mutations: _memoryCache.data, fileId: 'local-disk', storageMode: 'local-disk' };
@@ -688,6 +692,11 @@ export function getCustomColumns(
   return finalCols;
 }
 
+function canonTableName(t: any): string {
+  const s = String(t ?? '').trim();
+  return s === 'دلالين' ? 'الدلالين' : s;
+}
+
 export function applyMutations(
   fileName: string,
   tableName: string,
@@ -728,13 +737,18 @@ export function applyMutations(
   }
 
   const relevantAdds: any[] = [];
+  const canonReqTable = canonTableName(tableName);
   for (const added of mutations.adds || []) {
     if (deletesSet.has(added._adh_id)) {
       continue;
     }
 
     const matchesFile = fileName === 'all' || added._adh_file === fileName;
-    const matchesTable = !tableName || tableName === 'all' || added._adh_table === tableName;
+    const matchesTable =
+      !tableName ||
+      tableName === 'all' ||
+      added._adh_table === tableName ||
+      canonTableName(added._adh_table) === canonReqTable;
 
     if (matchesFile && matchesTable) {
       let finalAdded = { ...added };
