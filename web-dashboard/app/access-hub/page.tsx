@@ -240,6 +240,7 @@ export default function AccessHubPage() {
   const [error, setError] = useState<string | null>(null);
   const [lastSig, setLastSig] = useState<string>('');
   const [autoSyncMessage, setAutoSyncMessage] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
 
   // Modals States: Records (البيانات)
   const [isAddModalOpen, setIsAddModalOpen] = useState<boolean>(false);
@@ -511,30 +512,64 @@ export default function AccessHubPage() {
     return () => clearInterval(interval);
   }, [lastSig, activeFile, activeTable, page, limit, debouncedSearch, sortDir, sortCol]);
 
-  // Export to Excel / CSV
-  const handleExportCSV = () => {
-    if (!data || !data.rows || data.rows.length === 0) return;
-    const cols = data.columns;
-    const headerRow = cols.join(',');
-    const rowsText = data.rows.map((row) =>
-      cols
-        .map((col) => {
-          let v = row[col] || '';
-          v = String(v).replace(/"/g, '""');
-          return `"${v}"`;
-        })
-        .join(',')
-    );
+  // Export ALL matching records to Excel / CSV (not just current page)
+  const handleExportCSV = async () => {
+    if (!data || data.total_matches === 0 || isExporting) return;
+    setIsExporting(true);
+    try {
+      const guid = typeof window !== 'undefined' ? localStorage.getItem('sharecoc_device_guid') || '' : '';
+      const isAdminSession = typeof window !== 'undefined' && localStorage.getItem('sharecoc_admin_session') === 'true';
+      const activeSearch = searchQuery.trim() !== debouncedSearch ? searchQuery.trim() : debouncedSearch;
 
-    const csvContent = '\uFEFF' + [headerRow, ...rowsText].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `${activeFile}_${activeTable || 'الكل'}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+      const params = new URLSearchParams({
+        file: activeFile,
+        table: activeTable,
+        search: activeSearch,
+        sort_dir: sortDir,
+        sort_col: sortCol,
+        guid,
+        export: 'csv',
+      });
+
+      const res = await fetch(`/api/access-hub?${params.toString()}`, {
+        cache: 'no-store',
+        headers: {
+          'x-machine-guid': guid,
+          ...(isAdminSession ? { 'x-admin-role': 'admin' } : {}),
+        },
+      });
+
+      if (!res.ok) {
+        let errMsg = `فشل تصدير ملف CSV (${res.status})`;
+        try {
+          const errJson = await res.json();
+          if (errJson?.error) errMsg = errJson.error;
+        } catch {}
+        alert(errMsg);
+        return;
+      }
+
+      const exportedHeader = res.headers.get('X-Total-Exported');
+      const exportedCount = exportedHeader ? parseInt(exportedHeader, 10) : data.total_matches;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const safeFile = (activeFile === 'all' ? 'كافة_الأقسام' : activeFile).replace(/[\\/:*?"<>|]/g, '_');
+      const safeTable = (!activeTable || activeTable === 'all' ? 'جميع_الأصناف' : activeTable).replace(/[\\/:*?"<>|]/g, '_');
+      link.href = url;
+      link.setAttribute('download', `${safeFile}_${safeTable}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+      setAutoSyncMessage(`تم تصدير جميع السجلات (${(Number.isFinite(exportedCount) ? exportedCount : data.total_matches).toLocaleString('ar-IQ')} سجل) إلى ملف CSV بنجاح`);
+      setTimeout(() => setAutoSyncMessage(null), 5000);
+    } catch (err: any) {
+      alert('تعذر تصدير ملف CSV: ' + (err?.message || err));
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   // Submit Add Record
@@ -881,6 +916,7 @@ export default function AccessHubPage() {
       row['اسم التاجر'] ||
       row['اسم الشركة'] ||
       row['اسم الفندق'] ||
+      row['باسم الفندق'] ||
       row['اسم الصيدلية'] ||
       row['اسم المعمل'] ||
       row['اسم الدلال'] ||
@@ -892,6 +928,7 @@ export default function AccessHubPage() {
       row['اسم صاحب الشركة'] ||
       row['الاسم التجاري'] ||
       row['الإسم التجاري'] ||
+      row['الإسم'] ||
       row.Name ||
       'قيد مسجل بدون اسم';
 
@@ -1409,11 +1446,21 @@ export default function AccessHubPage() {
 
           <button
             onClick={handleExportCSV}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-[#F7F8FA] border border-[#D0D5DD] text-[#344054] rounded-lg text-xs font-semibold transition cursor-pointer"
-            title="تصدير السجلات إلى ملف Excel / CSV"
+            disabled={isExporting || !data || data.total_matches === 0}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-[#F7F8FA] border border-[#D0D5DD] text-[#344054] rounded-lg text-xs font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            title="تصدير كافة السجلات المطابقة إلى ملف Excel / CSV"
           >
-            <Download className="w-3.5 h-3.5 text-[#14372e]" />
-            <span>Excel</span>
+            {isExporting ? (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 text-[#14372e] animate-spin" />
+                <span>جاري التصدير...</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-3.5 h-3.5 text-[#14372e]" />
+                <span>Excel</span>
+              </>
+            )}
           </button>
 
           {userRole === 'admin' && (
@@ -1515,10 +1562,15 @@ export default function AccessHubPage() {
             )}
             <button
               onClick={handleExportCSV}
-              className="p-1 bg-white border border-[#D0D5DD] text-[#344054] rounded-lg"
-              title="تصدير Excel"
+              disabled={isExporting || !data || data.total_matches === 0}
+              className="p-1 bg-white border border-[#D0D5DD] text-[#344054] rounded-lg disabled:opacity-50"
+              title="تصدير كافة السجلات Excel / CSV"
             >
-              <Download className="w-3.5 h-3.5 text-[#14372e]" />
+              {isExporting ? (
+                <RefreshCw className="w-3.5 h-3.5 text-[#14372e] animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-[#14372e]" />
+              )}
             </button>
             {userRole === 'admin' && (
               <button

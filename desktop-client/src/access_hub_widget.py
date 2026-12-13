@@ -9,6 +9,7 @@
 import os
 import sys
 import re
+import csv
 import json
 import requests
 from pathlib import Path
@@ -415,6 +416,7 @@ COLUMN_PRIORITY = {
     'اسم التاجر': 1,
     'اسم الشركة': 1,
     'اسم الفندق': 1,
+    'باسم الفندق': 1,
     'اسم الصيدلية': 1,
     'اسم المعمل': 1,
     'اسم الدلال': 1,
@@ -598,6 +600,7 @@ def extract_card_fields(row: dict) -> dict:
         row.get("اسم التاجر") or
         row.get("اسم الشركة") or
         row.get("اسم الفندق") or
+        row.get("باسم الفندق") or
         row.get("اسم الصيدلية") or
         row.get("اسم المعمل") or
         row.get("اسم الدلال") or
@@ -609,6 +612,7 @@ def extract_card_fields(row: dict) -> dict:
         row.get("اسم صاحب الشركة") or
         row.get("الاسم التجاري") or
         row.get("الإسم التجاري") or
+        row.get("الإسم") or
         row.get("Name") or
         "قيد مسجل بدون اسم"
     )
@@ -904,6 +908,25 @@ class DataLoaderThread(QThread):
                         r_copy["_legacy_adh_id"] = f"{req_file}:{req_table}:{raw_key_id}"
                     rows.append(r_copy)
 
+        if not columns:
+            inferred_seen = set()
+            canon_req = canon_table(req_table)
+            for src_r in rows:
+                for k in src_r.keys():
+                    if not str(k).startswith("_adh_") and k != "_legacy_adh_id" and k not in inferred_seen:
+                        inferred_seen.add(k)
+                        columns.append(k)
+            for a in mutations.get("adds", []):
+                a_file = a.get("_adh_file")
+                a_table = a.get("_adh_table")
+                if (req_file == "all" or a_file == req_file) and (
+                    req_table == "all" or a_table == req_table or canon_table(a_table) == canon_req
+                ):
+                    for k in a.keys():
+                        if not str(k).startswith("_adh_") and k not in inferred_seen:
+                            inferred_seen.add(k)
+                            columns.append(k)
+
         # دمج الحقول المضافة والمحذوفة
         added_for_tbl = []
         deleted_for_tbl = []
@@ -1018,8 +1041,11 @@ class DataLoaderThread(QThread):
                 filtered_rows.sort(key=sort_key, reverse=(eff_sort_dir == 'desc'))
 
         total_matches = len(filtered_rows)
-        start_idx = (self.page - 1) * self.limit
-        page_rows = filtered_rows[start_idx:start_idx + self.limit]
+        if self.limit is None or self.limit <= 0:
+            page_rows = filtered_rows
+        else:
+            start_idx = (self.page - 1) * self.limit
+            page_rows = filtered_rows[start_idx:start_idx + self.limit]
 
         # حساب الإحصائيات الحية للأقسام والجداول محلياً
         file_map = {}
@@ -1079,10 +1105,114 @@ class DataLoaderThread(QThread):
             "sort_dir": self.sort_dir,
             "total_matches": total_matches,
             "page": self.page,
-            "limit": self.limit,
-            "total_pages": max(1, (total_matches + self.limit - 1) // self.limit),
+            "limit": self.limit if (self.limit is not None and self.limit > 0) else total_matches,
+            "total_pages": 1 if (self.limit is None or self.limit <= 0) else max(1, (total_matches + self.limit - 1) // self.limit),
             "rows": page_rows
         }
+
+
+class ExportCsvWorkerThread(QThread):
+    """خيط خلفي لتصدير كافة السجلات المطابقة إلى ملف CSV دون تجميد الواجهة"""
+    export_finished = pyqtSignal(bool, int, str, str)
+
+    def __init__(self, path, file_name, table_name, search_query="", sort_dir="none", sort_col="date_auto"):
+        super().__init__()
+        self.path = path
+        self.file_name = file_name
+        self.table_name = table_name
+        self.search_query = search_query
+        self.sort_dir = sort_dir
+        self.sort_col = sort_col
+
+    def run(self):
+        try:
+            local_dir = get_local_data_dir()
+            if local_dir.exists() and (local_dir / "index.json").exists():
+                loader = DataLoaderThread(
+                    self.file_name,
+                    self.table_name,
+                    search_query=self.search_query,
+                    page=1,
+                    limit=None,
+                    sort_dir=self.sort_dir,
+                    sort_col=self.sort_col,
+                )
+                result = loader._load_from_local_disk(local_dir)
+                if result:
+                    cols = list(result.get("columns", []))
+                    rows = result.get("rows", [])
+                    include_file = (self.file_name == "all")
+                    include_table = (self.table_name == "all" or result.get("active_table") == "all")
+
+                    export_cols = []
+                    if include_file:
+                        export_cols.append("القسم")
+                    if include_table:
+                        export_cols.append("الصنف")
+                    export_cols.extend(cols)
+
+                    with open(self.path, "w", encoding="utf-8-sig", newline="") as f:
+                        writer = csv.writer(f, lineterminator="\r\n")
+                        writer.writerow(export_cols)
+                        for r in rows:
+                            row_vals = []
+                            if include_file:
+                                v_file = r.get("_adh_file")
+                                row_vals.append("" if v_file is None else str(v_file))
+                            if include_table:
+                                v_tbl = r.get("_adh_table")
+                                row_vals.append("" if v_tbl is None else str(v_tbl))
+                            for c in cols:
+                                v = r.get(c)
+                                row_vals.append("" if v is None else str(v))
+                            writer.writerow(row_vals)
+
+                    self.export_finished.emit(True, len(rows), self.path, "")
+                    return
+
+            # في حال عدم توفر البيانات محلياً: جلب ملف CSV الكامل متدفقاً من السحابة
+            my_guid = get_desktop_machine_guid()
+            params = {
+                "file": self.file_name,
+                "table": self.table_name,
+                "search": self.search_query,
+                "sort_dir": self.sort_dir,
+                "sort_col": self.sort_col,
+                "guid": my_guid,
+                "export": "csv",
+            }
+            headers = {"x-machine-guid": my_guid}
+            with requests.get(CLOUD_API_URL, params=params, headers=headers, stream=True, timeout=120) as r:
+                if r.status_code != 200:
+                    err_detail = f"فشل تصدير البيانات من السحابة ({r.status_code})"
+                    try:
+                        err_json = r.json()
+                        if isinstance(err_json, dict) and err_json.get("error"):
+                            err_detail = str(err_json["error"])
+                    except Exception:
+                        pass
+                    self.export_finished.emit(False, 0, self.path, err_detail)
+                    return
+
+                total_exported_hdr = r.headers.get("X-Total-Exported")
+                with open(self.path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+
+                count = int(total_exported_hdr) if total_exported_hdr and total_exported_hdr.isdigit() else 0
+                if not count:
+                    try:
+                        with open(self.path, "r", encoding="utf-8-sig", newline="") as cf:
+                            reader = csv.reader(cf)
+                            next(reader, None)
+                            count = sum(1 for _ in reader)
+                    except Exception:
+                        count = 0
+
+                self.export_finished.emit(True, count, self.path, "")
+        except Exception as e:
+            self.export_finished.emit(False, 0, self.path, str(e))
 
 
 class RecordFormDialog(QDialog):
@@ -2025,6 +2155,7 @@ class AccessHubWidget(QWidget):
         self.date_columns = []
         self.current_data = None
         self.loader_thread = None
+        self.export_thread = None
         self._retired_loaders = []
         self.view_mode = "table"
         self.is_activated = bool(auto_start)
@@ -3761,27 +3892,43 @@ class AccessHubWidget(QWidget):
         )
 
     def _on_export_clicked(self):
-        if not self.current_data or not self.current_data.get("rows"):
+        if not self.current_data or self.current_data.get("total_matches", 0) == 0:
             QMessageBox.information(self, "تنبيه", "لا توجد سجلات لتصديرها.")
             return
 
-        path, _ = QFileDialog.getSaveFileName(self, "حفظ ملف Excel / CSV", f"{self.active_file}_{self.active_table}.csv", "ملف CSV (*.csv)")
-        if path:
-            try:
-                cols = self.current_data["columns"]
-                lines = [",".join([f'"{c}"' for c in cols])]
-                for r in self.current_data["rows"]:
-                    row_vals = []
-                    for c in cols:
-                        v = str(r.get(c, "") or "").replace('"', '""')
-                        row_vals.append(f'"{v}"')
-                    lines.append(",".join(row_vals))
+        if self.export_thread and self.export_thread.isRunning():
+            return
 
-                with open(path, "w", encoding="utf-8-sig") as f:
-                    f.write("\n".join(lines))
-                QMessageBox.information(self, "نجاح", f"تم تصدير البيانات بنجاح إلى:\n{path}")
-            except Exception as e:
-                QMessageBox.critical(self, "خطأ", f"فشل التصدير: {e}")
+        safe_file = "كافة_الأقسام" if self.active_file == "all" else str(self.active_file)
+        safe_table = "جميع_الأصناف" if not self.active_table or self.active_table == "all" else str(self.active_table)
+        default_name = re.sub(r'[\\/:*?"<>|]', "_", f"{safe_file}_{safe_table}.csv")
+
+        path, _ = QFileDialog.getSaveFileName(self, "حفظ ملف Excel / CSV", default_name, "ملف CSV (*.csv)")
+        if not path:
+            return
+
+        query = self.search_input.text().strip()
+        self.btn_export.setEnabled(False)
+        self.btn_export.setText("⏳ جاري التصدير...")
+
+        self.export_thread = ExportCsvWorkerThread(
+            path,
+            self.active_file,
+            self.active_table,
+            search_query=query,
+            sort_dir=self.sort_dir,
+            sort_col=self.sort_col,
+        )
+        self.export_thread.export_finished.connect(self._on_export_finished)
+        self.export_thread.start()
+
+    def _on_export_finished(self, ok: bool, count: int, path: str, err: str):
+        self.btn_export.setEnabled(True)
+        self.btn_export.setText("📥 Excel")
+        if ok:
+            QMessageBox.information(self, "نجاح", f"تم تصدير جميع السجلات ({count:,} سجل) بنجاح إلى:\n{path}")
+        else:
+            QMessageBox.critical(self, "خطأ", f"فشل التصدير: {err}")
 
 
     def _set_view_mode(self, mode: str):

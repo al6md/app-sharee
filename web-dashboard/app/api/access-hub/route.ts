@@ -71,6 +71,7 @@ const COLUMN_PRIORITY: Record<string, number> = {
   'ArabicName': 1,
   'اسم الشركة': 1,
   'اسم الفندق': 1,
+  'باسم الفندق': 1,
   'اسم الصيدلية': 1,
   'اسم المعمل': 1,
   'اسم الدلال': 1,
@@ -93,6 +94,8 @@ const COLUMN_PRIORITY: Record<string, number> = {
   'Activity': 5,
   'SpecificActivity': 5,
   'العمل التجاري': 5,
+  'نوع النشاط': 5,
+  'النشاط': 5,
   'النشاط التجاري': 5,
   'EnglishActivity': 6,
 
@@ -106,10 +109,13 @@ const COLUMN_PRIORITY: Record<string, number> = {
   'الهاتف': 9,
   'رقم الهاتف': 9,
   'Mobile': 9,
+  'Phone': 9,
 
   // 6. العنوان والموقع
   'العنوان': 10,
   'Address': 10,
+  'عنوان المحل': 10,
+  'المنطقة': 10,
   'المحافظة / الغرفة': 10,
 
   // 7. التواريخ
@@ -383,6 +389,7 @@ export async function GET(req: NextRequest) {
     // خيارات الفرز الزمني
     const sortDir = (url.searchParams.get('sort_dir') || 'none').toLowerCase(); // 'desc' | 'asc' | 'none'
     const sortColParam = url.searchParams.get('sort_col') || 'date_auto';
+    const exportFormat = (url.searchParams.get('export') || '').toLowerCase();
 
     const index = getIndex();
     const { mutations } = await getAccessHubMutations();
@@ -655,6 +662,21 @@ export async function GET(req: NextRequest) {
       : mutations;
     const mergedRows = applyMutations(requestedFile, activeTable, rawRows, mutationsView);
 
+    // في حال وجود جدول مضاف سحابياً دون تعريف أعمدة مسبق في الملف الأساسي، استنتاج الأعمدة من الصفوف
+    if (baseColumns.length === 0 && mergedRows.length > 0) {
+      const inferredCols: string[] = [];
+      const inferredSeen = new Set<string>();
+      for (const row of mergedRows) {
+        for (const k of Object.keys(row)) {
+          if (!k.startsWith('_adh_') && !inferredSeen.has(k)) {
+            inferredSeen.add(k);
+            inferredCols.push(k);
+          }
+        }
+      }
+      baseColumns = sortColumnsByPriority(inferredCols);
+    }
+
     // تطبيق الأعمدة المخصصة (إضافة / حذف الأعمدة السحابية)
     let columns = getCustomColumns(requestedFile, activeTable, baseColumns, mutations);
 
@@ -743,6 +765,83 @@ export async function GET(req: NextRequest) {
     }
 
     const totalMatches = filteredRows.length;
+
+    // تصدير جميع السجلات المطابقة كاملةً بصيغة CSV متدفقة (بدلاً من صفحة واحدة فقط)
+    if (exportFormat === 'csv') {
+      const exportCols: string[] = [];
+      if (requestedFile === 'all') exportCols.push('القسم');
+      if (activeTable === 'all') exportCols.push('الصنف');
+      exportCols.push(...columns);
+
+      const escapeCsvCell = (val: any): string => {
+        if (val === null || val === undefined) return '';
+        const str = String(val);
+        if (str === '') return '';
+        return `"${str.replace(/"/g, '""')}"`;
+      };
+
+      const safeFileLabel = (requestedFile === 'all' ? 'كافة_الأقسام' : requestedFile).replace(/[\\/:*?"<>|]/g, '_');
+      const safeTableLabel = (!activeTable || activeTable === 'all' ? 'جميع_الأصناف' : activeTable).replace(/[\\/:*?"<>|]/g, '_');
+      const downloadName = `${safeFileLabel}_${safeTableLabel}.csv`;
+      const encodedName = encodeURIComponent(downloadName);
+
+      const encoder = new TextEncoder();
+      const CHUNK_ROWS = 1000;
+      let offset = 0;
+      let headerSent = false;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          try {
+            if (!headerSent) {
+              const headerLine = '\uFEFF' + exportCols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',') + '\r\n';
+              controller.enqueue(encoder.encode(headerLine));
+              headerSent = true;
+              if (filteredRows.length === 0) {
+                controller.close();
+              }
+              return;
+            }
+
+            if (offset >= filteredRows.length) {
+              controller.close();
+              return;
+            }
+
+            const end = Math.min(offset + CHUNK_ROWS, filteredRows.length);
+            const lines: string[] = [];
+            for (let j = offset; j < end; j++) {
+              const row = filteredRows[j];
+              const cells: string[] = [];
+              if (requestedFile === 'all') cells.push(escapeCsvCell(row._adh_file ?? ''));
+              if (activeTable === 'all') cells.push(escapeCsvCell(row._adh_table ?? ''));
+              for (let k = 0; k < columns.length; k++) {
+                cells.push(escapeCsvCell(row[columns[k]]));
+              }
+              lines.push(cells.join(','));
+            }
+            offset = end;
+            controller.enqueue(encoder.encode(lines.join('\r\n') + '\r\n'));
+
+            if (offset >= filteredRows.length) {
+              controller.close();
+            }
+          } catch (streamErr) {
+            controller.error(streamErr);
+          }
+        },
+      });
+
+      return new NextResponse(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="access_hub_export.csv"; filename*=UTF-8''${encodedName}`,
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          'X-Total-Exported': String(totalMatches),
+        },
+      });
+    }
+
     const startIndex = (page - 1) * limit;
     const paginatedRows = filteredRows.slice(startIndex, startIndex + limit);
 
